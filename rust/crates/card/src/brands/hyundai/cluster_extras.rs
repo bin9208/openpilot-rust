@@ -64,7 +64,8 @@ pub const PROBE_SPEEDLIMIT_FLASH: u8 = 5;
 pub const PROBE_SIGNS: u8 = 6;
 pub const PROBE_FF_DETECT_ALT: u8 = 7;
 // 8 and 9 forced HDA_AutoSetSpd* in LFAHDA_CLUSTER (0x1E0) and are withdrawn:
-// an SOS call was reported during that test (cf5, 2026-11-29). Cause unproven.
+// the AVN showed the emergency-centre screen (call not connected) during that
+// test (cf5, 2026-11-29). Cause unproven.
 pub const PROBE_LANE_POSITION: u8 = 10;
 pub const PROBE_LF_LATERAL: u8 = 11;
 pub const PROBE_FF_DETECT: u8 = 12;

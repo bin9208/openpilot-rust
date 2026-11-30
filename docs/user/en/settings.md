@@ -459,7 +459,7 @@ These fixes apply without any setting.
 
 `CcncFrontRadarSide` (default `0`) draws adjacent-lane cars seen by the front radar in the empty LF / RF slots of CCNC 0x162. `1` on, `2` fixed test cars. Only 4 to 60 m ahead; cars beside or behind are not drawn, so never use it as a blind-spot check.
 
-`CanfdDebug` from 100 forces one 0x161 / 0x162 signal as `number x 100 + value`. Use it only while parked and set it back to `0`. Numbers 8 and 9 (0x1E0) were withdrawn after an SOS call was reported during the test.
+`CanfdDebug` from 100 forces one 0x161 / 0x162 signal as `number x 100 + value`. Use it only while parked and set it back to `0`. Numbers 8 and 9 (0x1E0) were withdrawn after the head unit showed the emergency-centre screen (no call connected) during the test; the cause is unproven.
 
 CCNC cluster, on the cars described for `CcncClusterDisplay`:
 
