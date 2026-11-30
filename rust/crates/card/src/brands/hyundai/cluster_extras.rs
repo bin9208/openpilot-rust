@@ -6,8 +6,6 @@
 //!   carrot's navigation limit while the camera reads no sign;
 //! - speed-limit assist arrow (0x161 SLA_ICON 1/2 white up/down, 3/4 green):
 //!   which way the set speed is from that limit;
-//! - auto set-speed popup (0x1E0 HDA_AutoSetSpd*): the set speed changed with
-//!   no driver button;
 //! - second car ahead (0x162 FF_*_ALT; the DBC lists only boxes and cones);
 //! - lane line distance (0x161 LANELINE_*_POSITION, 0.1 m: the owner car's
 //!   camera sends 10..20 for 0.9..1.7 m and mostly 15);
@@ -65,8 +63,8 @@ pub const PROBE_SLA_ICON: u8 = 4;
 pub const PROBE_SPEEDLIMIT_FLASH: u8 = 5;
 pub const PROBE_SIGNS: u8 = 6;
 pub const PROBE_FF_DETECT_ALT: u8 = 7;
-pub const PROBE_AUTO_SET_STA: u8 = 8;
-pub const PROBE_AUTO_SET_UPDATE: u8 = 9;
+// 8 and 9 forced HDA_AutoSetSpd* in LFAHDA_CLUSTER (0x1E0) and are withdrawn:
+// an SOS call was reported during that test (cf5, 2026-11-29). Cause unproven.
 pub const PROBE_LANE_POSITION: u8 = 10;
 pub const PROBE_LF_LATERAL: u8 = 11;
 pub const PROBE_FF_DETECT: u8 = 12;
@@ -77,9 +75,7 @@ impl Probe {
     pub fn from_debug(debug: i32) -> Option<Self> {
         let code = u8::try_from(debug / 100).ok()?;
         let value = u8::try_from(debug % 100).ok()?;
-        (1..=PROBE_LAST)
-            .contains(&code)
-            .then_some(Self { code, value })
+        ((1..=PROBE_LAST).contains(&code) && !matches!(code, 8 | 9)).then_some(Self { code, value })
     }
 
     fn value_for(probe: Option<Self>, code: u8) -> Option<f64> {
@@ -150,80 +146,9 @@ pub struct ExtrasInput {
 const LANE_PROB: f64 = 0.5;
 /// Set speed this far from the limit shows the assist arrow.
 const SLA_MARGIN_KPH: f64 = 2.;
-/// Auto set-speed popup: 2 s, not within 1.5 s of a driver button.
-const POPUP_FRAMES: u32 = 200;
-const BUTTON_QUIET_FRAMES: u32 = 150;
 /// Probe objects.
 const PROBE_DISTANCE: f64 = 35.;
 const PROBE_LIMIT: f64 = 80.;
-
-#[derive(Default)]
-pub struct Extras {
-    frame: u32,
-    last_button: Option<u32>,
-    last_set: Option<f64>,
-    popup_until: u32,
-    popup_value: f64,
-}
-
-impl Extras {
-    /// Every controller frame: track set-speed changes the driver did not make.
-    pub fn observe(&mut self, frame: u32, set_kph: f64, cruise: bool, button: bool) {
-        self.frame = frame;
-        if button {
-            self.last_button = Some(frame);
-        }
-        let quiet = self
-            .last_button
-            .is_none_or(|last| frame.wrapping_sub(last) > BUTTON_QUIET_FRAMES);
-        let valid = cruise && set_kph.is_finite() && set_kph > 0.;
-        if let (Some(last), true) = (self.last_set, valid) {
-            if quiet && (set_kph - last).abs() >= 1. {
-                self.popup_until = frame.wrapping_add(POPUP_FRAMES);
-                self.popup_value = set_kph;
-            }
-        }
-        self.last_set = valid.then_some(set_kph);
-        if !valid {
-            self.popup_until = frame;
-        }
-    }
-
-    fn popup(&self) -> Option<f64> {
-        let left = self.popup_until.wrapping_sub(self.frame);
-        (left > 0 && left <= POPUP_FRAMES).then_some(self.popup_value)
-    }
-
-    /// LFAHDA_CLUSTER (0x1E0): auto set-speed status, update flag and value.
-    #[must_use]
-    pub fn auto_set(&self, i: &ExtrasInput, metric: bool) -> Option<[f64; 3]> {
-        if let Some(value) = Probe::value_for(i.probe, PROBE_AUTO_SET_STA) {
-            return Some([value, 1., PROBE_LIMIT]);
-        }
-        if let Some(value) = Probe::value_for(i.probe, PROBE_AUTO_SET_UPDATE) {
-            return Some([1., value, PROBE_LIMIT]);
-        }
-        if !i.display {
-            return None;
-        }
-        let speed = self.popup()?;
-        let shown = if metric { speed } else { speed / 1.609_344 };
-        Some([1., 1., clip(shown.round(), 0., 255.)])
-    }
-}
-
-pub fn apply_auto_set(data: &mut Values, values: Option<[f64; 3]>) {
-    if let Some([status, update, value]) = values {
-        set(
-            data,
-            &[
-                ("HDA_AutoSetSpdSta", status),
-                ("HDA_AutoSetSpdUpdtSta", update),
-                ("HDA_AutoSetSpdVal", value),
-            ],
-        );
-    }
-}
 
 fn sla_icon(i: &ExtrasInput) -> f64 {
     let Some(limit) = i.nav.and_then(|nav| nav.kph()) else {
@@ -414,6 +339,9 @@ mod tests {
         assert_eq!(Probe::from_debug(102), Some(Probe { code: 1, value: 2 }));
         assert_eq!(Probe::from_debug(731), Some(Probe { code: 7, value: 31 }));
         assert_eq!(Probe::from_debug(1300), None);
+        for debug in 800..1000 {
+            assert_eq!(Probe::from_debug(debug), None);
+        }
         assert_eq!(Probe::from_debug(-1), None);
     }
 
@@ -506,29 +434,5 @@ mod tests {
         assert_eq!(data["LF_DETECT"], 3.);
         assert_eq!(data["LF_DETECT_LATERAL"], 0.5);
         assert_eq!(data["SPEEDLIMIT"], 0.);
-    }
-
-    #[test]
-    fn auto_set_popup_only_without_a_driver_button() {
-        let i = input();
-        let mut extras = Extras::default();
-        extras.observe(0, 80., true, false);
-        extras.observe(1, 70., true, false);
-        assert_eq!(extras.auto_set(&i, true), Some([1., 1., 70.]));
-        extras.observe(200, 70., true, false);
-        assert_eq!(extras.auto_set(&i, true), Some([1., 1., 70.]));
-        extras.observe(201, 70., true, false);
-        assert_eq!(extras.auto_set(&i, true), None);
-
-        // A driver button 1 s before the change: no popup.
-        extras.observe(300, 70., true, true);
-        extras.observe(400, 80., true, false);
-        assert_eq!(extras.auto_set(&i, true), None);
-
-        // Engaging (no previous set speed) is not an automatic change.
-        let mut extras = Extras::default();
-        extras.observe(0, 0., false, false);
-        extras.observe(1, 80., true, false);
-        assert_eq!(extras.auto_set(&i, true), None);
     }
 }

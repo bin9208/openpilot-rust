@@ -31,10 +31,6 @@ pub fn messages(
     let extras = {
         let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
         let set_kph = f64::from(cs.get_v_cruise_cluster());
-        let button = !cs.get_button_events()?.is_empty();
-        c.cluster
-            .extras
-            .observe(c.frame, set_kph, cc.get_enabled(), button);
         cluster_extras::ExtrasInput {
             display: c.ccnc_keys.0,
             probe: cluster_extras::Probe::from_debug(c.settings.debug),
@@ -107,7 +103,6 @@ pub fn messages(
                 lfa: captures.get("lfa"),
                 mdps: captures.get("mdps"),
                 scc: captures.get("scc_control"),
-                auto_set: c.cluster.extras.auto_set(&extras, state.metric),
             },
         )?);
         if !camera {

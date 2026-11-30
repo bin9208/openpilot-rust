@@ -287,7 +287,7 @@ These settings describe the car, harness, and device hardware configuration. Do 
 | Group | Parameters | Purpose |
 |---|---|---|
 | Hyundai/Kia | `HyundaiCameraSCC`, `IsLdwsCar`, `HapticFeedbackWhenSpeedCamera` | SCC connection, LDWS behavior, and speed-event haptics |
-| CAN FD/HDA | `CanfdHDA2`, `HyundaiCanfdClusterDirectTx`, `CanfdDebug`, `HDPuse`, `CcncClusterDisplay`, `CcncTrafficBackground` | HDA2 selection, cluster direct send, lane-change auto blinker, CAN FD diagnostics, HDP, and CCNC cluster display options |
+| CAN FD/HDA | `CanfdHDA2`, `HyundaiCanfdClusterDirectTx`, `CanfdDebug`, `HDPuse`, `CcncClusterDisplay`, `CcncTrafficBackground`, `CcncFrontRadarSide` | HDA2 selection, cluster direct send, lane-change auto blinker, CAN FD diagnostics, HDP, and CCNC cluster display options |
 | Radar | `EnableRadarTracks`, `RadarTrackFlip`, `EnableCornerRadar`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity` | SCC/front radar (including supported Bosch passive reception), front-track orientation, corner radar, and Carrot Radar processing and cut-in sensitivity |
 | Driver monitoring | `DriverMonitoringEnabled` (search only), `DriverMonitoringMode`, `CarrotVisionEnabled`, `MuteDoor`, `MuteSeatbelt` | Driver monitoring and selected vehicle alerts |
 | Vehicle assistance | `MaxAngleFrames`, `SpeedFromPCM` | Steering-angle frames and stock-SCC speed control |
@@ -456,6 +456,10 @@ Experimental DM switches to standard monitoring for 20 seconds only when moving 
 ## Always-on changes (no setting)
 
 These fixes apply without any setting.
+
+`CcncFrontRadarSide` (default `0`) draws adjacent-lane cars seen by the front radar in the empty LF / RF slots of CCNC 0x162. `1` on, `2` fixed test cars. Only 4 to 60 m ahead; cars beside or behind are not drawn, so never use it as a blind-spot check.
+
+`CanfdDebug` from 100 forces one 0x161 / 0x162 signal as `number x 100 + value`. Use it only while parked and set it back to `0`. Numbers 8 and 9 (0x1E0) were withdrawn after an SOS call was reported during the test.
 
 CCNC cluster, on the cars described for `CcncClusterDisplay`:
 

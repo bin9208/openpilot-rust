@@ -28,7 +28,6 @@ pub struct ClusterState {
     pub sync: CameraSync,
     pub display: super::ccnc_display::CcncDisplay,
     pub side_radar: super::side_radar::SideRadar,
-    pub extras: super::cluster_extras::Extras,
 }
 
 pub struct ClusterInput<'a> {
@@ -273,8 +272,6 @@ pub struct LfaClusterAlert<'a> {
     pub lfa: Option<&'a Values>,
     pub mdps: Option<&'a Values>,
     pub scc: Option<&'a Values>,
-    /// HDA_AutoSetSpdSta / UpdtSta / Val (cluster_extras).
-    pub auto_set: Option<[f64; 3]>,
 }
 
 pub fn lfa_cluster(
@@ -319,7 +316,6 @@ pub fn lfa_cluster(
     {
         data.insert("HDA_InfoPUDis".into(), 5.);
     }
-    super::cluster_extras::apply_auto_set(&mut data, alert.auto_set);
     Ok(vec![writer.frame(
         "LFAHDA_CLUSTER",
         bus.ecan,

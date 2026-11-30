@@ -291,7 +291,7 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 | 중분류 | 파라미터 | 용도 |
 |---|---|---|
 | 현대·기아 | `HyundaiCameraSCC`, `IsLdwsCar`, `HapticFeedbackWhenSpeedCamera` | SCC 연결 방식, LDWS 차량과 카메라 구간 햅틱 |
-| CANFD·HDA | `CanfdHDA2`, `HyundaiCanfdClusterDirectTx`, `CanfdDebug`, `HDPuse`, `CcncClusterDisplay`, `CcncTrafficBackground` | HDA2 차량, 계기판 직접 송신, 차로변경 깜빡이 자동, CAN FD 디버그·HDP 기능과 CCNC 계기판 표시 옵션 |
+| CANFD·HDA | `CanfdHDA2`, `HyundaiCanfdClusterDirectTx`, `CanfdDebug`, `HDPuse`, `CcncClusterDisplay`, `CcncTrafficBackground`, `CcncFrontRadarSide` | HDA2 차량, 계기판 직접 송신, 차로변경 깜빡이 자동, CAN FD 디버그·HDP 기능과 CCNC 계기판 표시 옵션 |
 | 레이더 | `EnableRadarTracks`, `RadarTrackFlip`, `EnableCornerRadar`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity` | SCC·전방 레이더(지원되는 Bosch passive 수신 포함), 전방 트랙 좌우 보정, 코너 레이더와 당근레이더 처리·컷인 감도 |
 | 운전자 모니터링 | `DriverMonitoringEnabled`(검색 전용), `DriverMonitoringMode`, `CarrotVisionEnabled`, `MuteDoor`, `MuteSeatbelt` | 운전자 모니터링과 일부 차량 경고음 처리 |
 | 차량 보조 | `MaxAngleFrames`, `SpeedFromPCM` | 최대 조향각 관련 프레임과 순정 SCC 속도 제어 방식 |
@@ -457,6 +457,10 @@ Carrot Vision에는 `carrot_settings.json` 카탈로그와 별도로 **AR 표시
 ## 항상 적용되는 변경 (설정 없음)
 
 아래 수정은 설정 없이 적용됩니다.
+
+`CcncFrontRadarSide`(기본 `0`)는 전방레이더의 옆 차로 차량을 CCNC 0x162의 빈 LF·RF 칸에 그립니다. `1` 켬, `2` 고정 차량 시험. 앞쪽 4~60 m만 해당하고 옆·뒤 차량은 그리지 않으므로 사각지대 확인에 쓰면 안 됩니다.
+
+`CanfdDebug` 100 이상은 `번호×100+값`으로 0x161·0x162 신호 하나를 고정하는 시험입니다. 정차 상태에서만 쓰고 끝나면 `0`으로 되돌리세요. 8·9번(0x1E0)은 시험 중 SOS 연결이 보고되어 뺐습니다.
 
 CCNC 계기판(`CcncClusterDisplay`에 적은 차량):
 
