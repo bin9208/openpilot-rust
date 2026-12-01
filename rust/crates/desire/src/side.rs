@@ -293,7 +293,7 @@ impl SideState {
     }
 }
 
-fn interpolate(time: f64, values: &[f64]) -> f64 {
+pub(crate) fn interpolate(time: f64, values: &[f64]) -> f64 {
     let index = (1..33)
         .find(|&index| 10.0 * (f64::from(index) / 32.0).powi(2) >= time)
         .unwrap();

@@ -208,6 +208,9 @@ pub struct Navigation {
     pub current_lane: i64,
     pub lanes_on_route: Vec<i64>,
     pub lane_distance: f64,
+    /// TMAP's current guidance point (carrotNavi.guidanceCurrent) while fresh:
+    /// turn type and metres. `None` without a navigation app.
+    pub guide_point: Option<(i32, f64)>,
 }
 
 /// Metres between TMAP's guided point and the navigation turn for the lane

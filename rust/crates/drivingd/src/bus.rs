@@ -149,3 +149,23 @@ pub fn nav_lane(state: &State) -> Result<Option<NavLane>, Error> {
         distance: f64::from(lane.get_distance_m()),
     }))
 }
+
+/// TMAP's current guidance point (turn type, metres) while carrotNavi is alive
+/// and valid and the guidance is present; `None` without a navigation app.
+pub fn nav_point(state: &State) -> Result<Option<(i32, f64)>, Error> {
+    let topic = state.topic("carrotNavi")?;
+    if !(topic.seen && topic.alive && topic.valid) {
+        return Ok(None);
+    }
+    let event::CarrotNavi(value) = topic.event()?.which()? else {
+        return Ok(None);
+    };
+    let guidance = value?.get_guidance_current()?;
+    if !guidance.get_meta()?.get_present() || guidance.get_turn_type() <= 0 {
+        return Ok(None);
+    }
+    Ok(Some((
+        guidance.get_turn_type(),
+        f64::from(guidance.get_distance_m()),
+    )))
+}

@@ -143,6 +143,8 @@ On a car without BSD, or whose BSD signal does not arrive, the side and rear are
 
 To the **left**, into an existing lane, it starts by itself only when TMAP's lane guidance for that turn puts the car in lane 2 or beyond; in lane 1 or without guidance either value needs steering torque in that direction. When TMAP's lane guidance marks the current lane as one that keeps to the route, ATC does not change lanes: on an overpass reached from lanes 1 and 2, the car stays in lane 2. On an undivided road the lane beyond the left line may be the oncoming one, and without the line's colour the model's road edge includes it (the Seoul round-trip log has a left change starting from the lane beside the double yellow line). carrot left it to the driver for the same reason. A pocket opening on the left still starts by itself, and none starts within 30 m of the turn point (inside the junction).
 
+**Inside an underpass** ATC starts no lane change and lights no indicator. It holds from TMAP's underpass-entrance guidance point (type 119) until the road (the width between the model's road edges) opens where the service road joins, at most 1.5 km. TMAP's lane guidance for the junction beyond counts the service road's lanes, and a lane change began between the walls beside the solid line. The driver's lever and a lane change already running are unchanged. Without TMAP (Mapbox, stock navigation) the underpass is unknown and nothing is held.
+
 In the turn phase, when the car is already in the lane at the edge (no lane on that side, less than 1.2 m to the edge, no BSD there), the turn starts within 20 m of the turn point below 40 km/h instead of waiting for a lane change.
 
 ### `AtcLaneCount` — ATC lane count

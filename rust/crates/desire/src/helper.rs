@@ -8,7 +8,7 @@ use crate::{
         lever_maneuver, DriverPress, LaneCrossing, LeverChoice, LeverForcedTurn, LeverRequestWait,
         LEVER_REQUEST_WAIT_S, STALK_QUEUE_GUARD_S,
     },
-    side::SideState,
+    side::{interpolate, SideState},
     types::{
         maximum, minimum, Config, IndicatorConfig, Input, InvalidModel, Maneuver, Navigation,
         State, DT, MIN_SPEED, POCKET_MIN_SPEED,
@@ -53,6 +53,9 @@ pub struct DesireHelper {
     /// Seconds an ATC request has waited in Off since its lane change ended
     /// unfinished; ATC_RETRY_S re-arms it (see the Off state).
     pub atc_retry_timer: f64,
+    /// No ATC lane change between an underpass's walls.
+    #[serde(skip)]
+    pub underpass: crate::underpass::Underpass,
     /// Driver torque cancels of this ATC request; ATC_CANCELS_MAX stops the retries.
     pub atc_cancels: u8,
     #[serde(skip)]
@@ -175,6 +178,7 @@ impl Default for DesireHelper {
             lane_change_available_right: false,
             pocket_done: false,
             atc_retry_timer: 0.0,
+            underpass: crate::underpass::Underpass::default(),
             atc_cancels: 0,
             stalk_counts: None,
             queued_lane_change: 0,
@@ -675,6 +679,15 @@ impl DesireHelper {
             // overpass go straight, a right turn allowed from lanes 3-4): stay.
             if navigation.in_route_lane() {
                 self.atc_active = 0;
+            } else if self.underpass.holding()
+                && matches!(self.lane_change_state, State::Off | State::PreLaneChange)
+            {
+                // Between an underpass's walls: no lane change, no lamp. One that
+                // began before the entrance finishes; the driver's own lever and a
+                // cancelled request (2) are left as they are.
+                if self.atc_active != 2 {
+                    self.atc_active = 0;
+                }
             } else if self.atc_active != 2 {
                 blinker = if matches!(kind, "fork left" | "atc left") {
                     1
@@ -768,6 +781,11 @@ impl DesireHelper {
         let below_speed = car.v_ego < MIN_SPEED;
         let trailer = car.trailer_connected;
         self.sides(input);
+        let width = (interpolate(1.0, &input.model.road_edges[1])
+            - interpolate(1.0, &input.model.road_edges[0]))
+        .abs();
+        self.underpass
+            .update(input.navigation.guide_point, car.v_ego, width);
         if trailer {
             self.left.lane_change_available = false;
             self.right.lane_change_available = false;
@@ -2045,6 +2063,44 @@ mod pocket_tests {
             started |= helper.lane_change_state == State::Starting;
         }
         assert!(!started, "20 m from the turn point");
+    }
+
+    #[test]
+    fn no_atc_lane_change_between_an_underpass_walls() {
+        let mut helper = atc_ready();
+        let at = |point: (i32, f64), atc: &str| {
+            let mut input = middle_lane(60., atc);
+            input.navigation.guide_point = Some(point);
+            input
+        };
+        step(&mut helper, &at((119, 4.), ""));
+        for frame in 0..200 {
+            step(&mut helper, &at((13, 290.), "atc right"));
+            assert_eq!(helper.lane_change_state, State::Off, "frame {frame}");
+        }
+        // the driver's lever still changes lanes there
+        let mut lever = at((13, 290.), "atc right");
+        lever.car.right_blinker = true;
+        lever.car.blinker_lever = 2;
+        let mut started = false;
+        for _ in 0..80 {
+            step(&mut helper, &lever);
+            started |= helper.lane_change_state == State::Starting;
+        }
+        assert!(started, "the driver's lever");
+    }
+
+    #[test]
+    fn the_same_atc_lane_change_starts_without_the_underpass() {
+        let mut helper = atc_ready();
+        let mut started = false;
+        for _ in 0..80 {
+            let mut input = middle_lane(60., "atc right");
+            input.navigation.guide_point = Some((13, 290.));
+            step(&mut helper, &input);
+            started |= helper.lane_change_state == State::Starting;
+        }
+        assert!(started);
     }
 
     #[test]
