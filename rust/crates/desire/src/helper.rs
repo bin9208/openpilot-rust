@@ -50,6 +50,18 @@ pub struct DesireHelper {
     pub lane_change_available_right: bool,
     /// 이번 회전(ATC turn 단계)에서 포켓차로로 이미 한 번 옮겼는지
     pub pocket_done: bool,
+    /// Lamp side (1 left / 2 right) while the model drifts by itself into the
+    /// lane an ATC request asks for, the lane-change FSM still Off.
+    pub pocket_lamp: u8,
+    /// Side the car already crossed into by itself during this ATC request: the
+    /// turn-phase pocket move is done (00000cff segment 2).
+    pub pocket_entered: u8,
+    #[serde(skip)]
+    pocket_drift_t: f64,
+    #[serde(skip)]
+    pocket_lamp_t: f64,
+    #[serde(skip)]
+    pocket_crossing: LaneCrossing,
     /// Seconds an ATC request has waited in Off since its lane change ended
     /// unfinished; ATC_RETRY_S re-arms it (see the Off state).
     pub atc_retry_timer: f64,
@@ -176,6 +188,11 @@ impl Default for DesireHelper {
             lane_change_available_left: false,
             lane_change_available_right: false,
             pocket_done: false,
+            pocket_lamp: 0,
+            pocket_entered: 0,
+            pocket_drift_t: 0.0,
+            pocket_lamp_t: 0.0,
+            pocket_crossing: LaneCrossing::default(),
             atc_retry_timer: 0.0,
             atc_cancels: 0,
             stalk_counts: None,
@@ -1008,6 +1025,10 @@ impl DesireHelper {
             && !driver_enabled
             && !trailer
             && !self.pocket_done
+            // Already drifted into the pocket by itself: a lane opening beside it
+            // now is the next lane over, not the pocket (00000cff segment 2: a
+            // left change began at 8 km/h 33 m before the turn, wheel +74°).
+            && self.pocket_entered != blinker
             && self.tesla.app_direction == 0
             && matches!(self.atc_type.as_str(), "turn left" | "turn right")
             // Not inside the junction: the road edge vanishes at the crosswalk and
@@ -1411,13 +1432,15 @@ impl DesireHelper {
         // Origin is latched before injected lamps can look like driver input.
         // preLaneChange is excluded: indicate only actual lane changes.
         let turning = matches!(self.desire, 1 | 2);
+        self.pocket_drift(input, atc, !driver_enabled && !trailer, turning);
         let changing = matches!(self.lane_change_state, State::Starting | State::Finishing);
         let continuing = if self.auto_turn_signal_lane_change {
-            changing
+            (changing && self.lane_change_direction == self.auto_turn_signal)
+                || (self.pocket_lamp != 0 && self.pocket_lamp == self.auto_turn_signal)
         } else {
-            turning
+            turning && self.lane_change_direction == self.auto_turn_signal
         };
-        if !continuing || self.lane_change_direction != self.auto_turn_signal {
+        if !continuing {
             self.auto_turn_signal = 0;
         }
         if self.auto_turn_signal == 0 && atc_enabled && !driver_enabled && self.atc_active == 1 {
@@ -1428,6 +1451,13 @@ impl DesireHelper {
                 self.auto_turn_signal = self.lane_change_direction;
                 self.auto_turn_signal_lane_change = true;
             }
+        }
+        if self.auto_turn_signal == 0 && self.pocket_lamp != 0 && !driver_enabled {
+            // Lamp only: the FSM stays Off and the lamp comes back masked
+            // (journal → boundary_indicator.own) like the turn lamp, so it
+            // never starts a lane change of its own.
+            self.auto_turn_signal = self.pocket_lamp;
+            self.auto_turn_signal_lane_change = true;
         }
         Ok(self.desire)
     }
@@ -1494,6 +1524,82 @@ impl DesireHelper {
 /// blind spot and side clear. The car's own blind-spot signal counts even when
 /// Metres from the turn point below which the turn phase no longer looks for a pocket.
 const POCKET_TURN_MIN_DIST: f64 = 30.0;
+/// Pocket drift: the model follows a widening pocket by itself while ATC asks
+/// for that side and the FSM never starts (00000cff segment 2: "atc left" from
+/// 205 m, left line 1.45 → 0.40 m over 2.5 s at 40-45 km/h, crossed at 57 m,
+/// no lamp until the turn desire 51 m before the turn). Within this distance of
+/// the requested side's line for POCKET_DRIFT_S, the lamp alone comes on.
+const POCKET_DRIFT_NEAR_M: f64 = 0.9;
+const POCKET_DRIFT_S: f64 = 0.5;
+const POCKET_DRIFT_MIN_SPEED: f64 = 15.0 / 3.6;
+/// Lamp kept after the drift stops reading (lines flicker at low probability)
+/// and after the crossing, until the turn desire takes the lamp over.
+const POCKET_LAMP_HOLD_S: f64 = 2.0;
+const POCKET_LAMP_AFTER_CROSS_S: f64 = 1.5;
+
+impl DesireHelper {
+    /// Lamp for a pocket the model enters by itself (`pocket_lamp`), and the
+    /// side it crossed into (`pocket_entered`). Never moves the FSM.
+    fn pocket_drift(&mut self, input: &Input, atc: u8, allowed: bool, turning: bool) {
+        let side = match self.atc_type.as_str() {
+            "atc left" | "turn left" => 1,
+            "atc right" | "turn right" => 2,
+            _ => 0,
+        };
+        // `atc` is 0 where md keeps the car in its lane ("in route lane" by
+        // TMAP's current lane, which is often wrong: 00000cff segment 2 asked
+        // "atc left" for 205 m with ATC idle). A drift there still gets the
+        // lamp: the car is moving toward the side navigation asks for.
+        if side == 0 || (atc != 0 && atc != side) {
+            self.pocket_entered = 0;
+        }
+        let active = allowed
+            && side != 0
+            && (atc == 0 || atc == side)
+            && self.atc_active != 2
+            && input.lateral_active
+            && self.tesla.app_direction == 0
+            && matches!(self.lane_change_state, State::Off | State::PreLaneChange)
+            && !turning;
+        if !active {
+            self.pocket_drift_t = 0.0;
+            self.pocket_lamp_t = 0.0;
+            self.pocket_lamp = 0;
+            self.pocket_crossing = LaneCrossing::default();
+            return;
+        }
+        let lines = &input.model.lane_lines;
+        let y = |i: usize| lines[i].first().copied().unwrap_or(f64::NAN);
+        let (left, right) = (y(1), y(2));
+        let near = if side == 1 { -left } else { right };
+        // Line probabilities fall to ~0 while the pocket opens (cff: 0.0-0.1),
+        // so plausible geometry stands in for them.
+        let drifting = self.pocket_entered != side
+            && (2.4..=4.6).contains(&(right - left))
+            && near.is_finite()
+            && near < POCKET_DRIFT_NEAR_M
+            && input.car.v_ego > POCKET_DRIFT_MIN_SPEED
+            && input.navigation.x_dist_to_turn >= POCKET_TURN_MIN_DIST;
+        self.pocket_drift_t = if drifting {
+            self.pocket_drift_t + DT
+        } else {
+            0.0
+        };
+        if self.pocket_drift_t >= POCKET_DRIFT_S {
+            self.pocket_lamp_t = POCKET_LAMP_HOLD_S;
+        }
+        if self.pocket_lamp_t > 0.0 {
+            if self.pocket_crossing.update(lines, side == 1) == 0.0 {
+                self.pocket_entered = side;
+                self.pocket_lamp_t = self.pocket_lamp_t.max(POCKET_LAMP_AFTER_CROSS_S);
+            }
+        } else {
+            self.pocket_crossing = LaneCrossing::default();
+        }
+        self.pocket_lamp = if self.pocket_lamp_t > 0.0 { side } else { 0 };
+        self.pocket_lamp_t = (self.pocket_lamp_t - DT).max(0.0);
+    }
+}
 /// Seconds in the next lane after which a change ends even if the model's
 /// lane-change probability stays up (phone models: normal changes finished a
 /// median 1.3 s, 90 % 2.1 s after the crossing; the second lane came 2.2-4.5 s).
@@ -1889,6 +1995,82 @@ mod pocket_tests {
         }
         assert!(started, "pocket lane change in the turn phase");
         assert!(helper.pocket_done);
+    }
+
+    /// The lane lines as the model draws them while the car drifts `off` metres
+    /// to the left of the ego lane centre (lane 3.5 m), lines barely seen.
+    fn drifted(kph: f64, atc: &str, off: f64, dist: f64) -> Input {
+        let mut input = input(kph, atc, false);
+        let line = |y: f64| vec![y; N];
+        input.model.lane_lines = [
+            line(-5.25 + off),
+            line(-1.75 + off),
+            line(1.75 + off),
+            line(5.25 + off),
+        ];
+        input.model.lane_line_probs = [0.0, 0.1, 0.1, 0.0];
+        input.navigation.x_dist_to_turn = dist;
+        input
+    }
+
+    /// Route 00000cff segment 2: "atc left", the model followed the widening
+    /// pocket by itself (left line 1.45 → 0.40 m) and the FSM never started,
+    /// so no lamp until the turn desire.
+    #[test]
+    fn a_pocket_the_model_drifts_into_gets_the_lamp_only() {
+        let mut helper = DesireHelper::new(false, None);
+        run(&mut helper, &drifted(43., "atc left", 0.0, 90.), 20);
+        let state = helper.lane_change_state;
+        assert_eq!(helper.auto_turn_signal, 0, "centred: no lamp");
+        run(&mut helper, &drifted(43., "atc left", 1.1, 85.), 5);
+        assert_eq!(helper.auto_turn_signal, 0, "not before POCKET_DRIFT_S");
+        run(&mut helper, &drifted(43., "atc left", 1.1, 80.), 10);
+        assert_eq!(helper.pocket_lamp, 1);
+        assert_eq!(
+            (helper.auto_turn_signal, helper.auto_turn_signal_lane_change),
+            (1, true)
+        );
+        assert_eq!(
+            helper.lane_change_state, state,
+            "the lamp never moves the FSM"
+        );
+        assert_eq!(helper.desire, 0);
+        // Crossed: the left line relabels 2.5 m out. Lamp held, then off.
+        run(&mut helper, &drifted(43., "atc left", -0.6, 60.), 1);
+        assert_eq!(helper.pocket_entered, 1);
+        assert_eq!(helper.auto_turn_signal, 1, "held after the crossing");
+        run(&mut helper, &drifted(43., "atc left", -0.6, 55.), 40);
+        assert_eq!(helper.auto_turn_signal, 0, "off once the hold ran out");
+        // Drifting left under a right request is no pocket (its own ATC change
+        // may still light the right lamp).
+        let mut helper = DesireHelper::new(false, None);
+        run(&mut helper, &drifted(43., "atc right", 1.1, 80.), 20);
+        assert_eq!(helper.pocket_lamp, 0);
+        assert_ne!(helper.auto_turn_signal, 1);
+    }
+
+    /// Same drive, 28.5 s: already in the pocket, the turn phase saw a lane
+    /// open on the left and began another left change at 8-10 km/h (wheel +74°).
+    #[test]
+    fn a_turn_does_not_move_again_after_drifting_into_the_pocket() {
+        let mut helper = DesireHelper::new(false, None);
+        run(&mut helper, &drifted(43., "atc left", 1.1, 80.), 15);
+        run(&mut helper, &drifted(43., "atc left", -0.6, 60.), 2);
+        assert_eq!(helper.pocket_entered, 1);
+        run(&mut helper, &input(20., "turn left", false), 10);
+        assert_eq!(
+            helper.pocket_entered, 1,
+            "kept from atc left into turn left"
+        );
+        let mut started = false;
+        for _ in 0..40 {
+            step(&mut helper, &input(20., "turn left", true));
+            started |= helper.lane_change_state == State::Starting;
+        }
+        assert!(!started, "no second pocket move");
+        // The request ending clears it for the next junction.
+        run(&mut helper, &input(40., "none", false), 2);
+        assert_eq!(helper.pocket_entered, 0);
     }
 
     #[test]
