@@ -25,6 +25,8 @@ pub struct CarState {
     pub steering_angle_deg: f64,
     pub can_valid: bool,
     pub can_timeout: bool,
+    pub left_blindspot: bool,
+    pub right_blindspot: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -284,6 +286,9 @@ pub struct TickInput {
     pub gps: GpsInput,
     #[serde(default)]
     pub nav_instruction: Option<InstructionInput>,
+    /// The desire helper waiting in preLaneChange: 1 left, 2 right, 0 not (gap.rs).
+    #[serde(default)]
+    pub lane_change_wait: u8,
 }
 
 #[derive(Clone, Debug, Deserialize)]

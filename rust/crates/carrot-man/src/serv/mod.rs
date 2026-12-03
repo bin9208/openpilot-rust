@@ -1,4 +1,5 @@
 mod detection;
+mod gap;
 mod gas;
 mod gps;
 mod projection;
@@ -47,6 +48,9 @@ pub struct CarrotServ {
     pub turn_floor_until: f64,
     /// Largest wheel angle of the corner being driven (0 on the straight).
     pub corner_peak: f64,
+    /// AtcGapSeek state (gap.rs).
+    #[serde(skip)]
+    pub gap: gap::GapSeek,
 }
 
 /// How long the turn floor outlives ATC's last "turn left/right": the
@@ -58,6 +62,7 @@ impl CarrotServ {
     pub fn new(settings: settings::Settings) -> Self {
         Self {
             corner_peak: 0.,
+            gap: gap::GapSeek::default(),
             nav: NavigationState::default(),
             speed: SpeedState::default(),
             gps: GpsState {
