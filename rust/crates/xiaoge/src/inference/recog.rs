@@ -1,9 +1,10 @@
 //! The carrot recognizer (AI Hub trained: lane colour and type, crosswalk,
 //! stop line, road obstacles) as one ONNX model on the Jetlink App's GPU.
-//! Only with `OnnxComputeMode` 3 and its bundle installed. It runs whenever
-//! the last reply is back, so a fast App gives it every road frame and a slow
-//! one fewer; a frame the App cannot take leaves the comma's own lane model to
-//! run at its interval. Obstacles are reported only, nothing acts on them.
+//! On md it is the road camera's only model: it runs whenever its bundle is
+//! installed, whatever `OnnxComputeMode` says (that now only places the BSD
+//! model). It runs whenever the last reply is back, so a fast App gives it
+//! every road frame and a slow one fewer; a refused frame waits 1 s and
+//! nothing runs instead. Obstacles are reported only, nothing acts on them.
 use super::remote::Remote;
 use crate::{
     lane::{Obstacle, Recognition, ResultData},
