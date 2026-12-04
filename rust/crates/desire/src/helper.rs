@@ -98,6 +98,12 @@ pub struct DesireHelper {
     turn_near_wait: u8,
     #[serde(skip)]
     turn_near_open: bool,
+    /// md: the recognizer's stop line in this turn phase — last distance seen
+    /// and seconds since.
+    #[serde(skip)]
+    turn_stop_seen: Option<f64>,
+    #[serde(skip)]
+    turn_stop_lost: f64,
     /// Physical-indicator observers (carrot `boundary_indicator_supported`:
     /// any non-passive car, or a Kick car).
     #[serde(skip)]
@@ -203,6 +209,8 @@ impl Default for DesireHelper {
             turn_hold_time: 0.0,
             turn_near_wait: 0,
             turn_near_open: false,
+            turn_stop_seen: None,
+            turn_stop_lost: 0.0,
             indicator_supported: false,
             kick_supported: false,
             indicator_config: IndicatorConfig::default(),
@@ -719,6 +727,8 @@ impl DesireHelper {
         }
         if self.atc_type != kind {
             self.turn_near_open = false;
+            self.turn_stop_seen = None;
+            self.turn_stop_lost = 0.0;
         }
         if self.atc_type != kind && !(tesla && app != 0) {
             enabled = false;
@@ -1131,7 +1141,12 @@ impl DesireHelper {
                 if !atc_turn {
                     self.turn_near_open = true;
                 } else if !self.turn_near_open {
-                    self.turn_near_open = turn_near(&input.navigation, side, car.v_ego);
+                    // md: the recognizer's stop line decides when it is seen;
+                    // TMAP's distance only without one.
+                    self.turn_near_open = match self.stop_line_gate(&input.navigation, side) {
+                        Some(open) => open || turn_map_passed(&input.navigation, side),
+                        None => turn_near(&input.navigation, side, car.v_ego),
+                    };
                 }
                 if self.turn_disable_count > 0 {
                     self.turn_direction = 0;
@@ -1565,6 +1580,55 @@ const TURN_LEFT_NEAR_M: f64 = 20.0;
 const TURN_RIGHT_NEAR_M: f64 = 10.0;
 const TURN_NEAR_S: f64 = 1.2;
 
+/// md: the Carrot recognizer's stop line marks where the junction begins far
+/// better than TMAP's ±10 m. A left turn's desire waits until the car is at the
+/// line, a right turn's until it is close; a line last seen near that then went
+/// under the bonnet counts as reached. A line out of step with TMAP's turn point
+/// (another junction's) is not used, and one lost from far away (a car ahead
+/// hides it) hands back to the TMAP distance.
+const STOP_OPEN_LEFT_M: f64 = 4.0;
+const STOP_OPEN_RIGHT_M: f64 = 8.0;
+const STOP_PASSED_M: f64 = 9.0;
+const STOP_PASSED_S: f64 = 0.3;
+const STOP_LOST_S: f64 = 1.0;
+/// TMAP's turn point minus the stop line distance, metres, for a line of this junction.
+const STOP_MATCH_M: (f64, f64) = (-15.0, 30.0);
+
+impl DesireHelper {
+    /// `Some(open)` while the stop line decides, `None` for the TMAP distance.
+    fn stop_line_gate(&mut self, nav: &crate::types::Navigation, side: u8) -> Option<bool> {
+        let matched = nav.stop_line_m.filter(|d| {
+            d.is_finite() && (STOP_MATCH_M.0..=STOP_MATCH_M.1).contains(&(nav.x_dist_to_turn - d))
+        });
+        if let Some(distance) = matched {
+            self.turn_stop_seen = Some(distance);
+            self.turn_stop_lost = 0.0;
+            let open = if side == 1 {
+                STOP_OPEN_LEFT_M
+            } else {
+                STOP_OPEN_RIGHT_M
+            };
+            return Some(distance <= open);
+        }
+        let last = self.turn_stop_seen?;
+        self.turn_stop_lost += DT;
+        if last <= STOP_PASSED_M {
+            Some(self.turn_stop_lost >= STOP_PASSED_S)
+        } else if self.turn_stop_lost <= STOP_LOST_S {
+            Some(false)
+        } else {
+            self.turn_stop_seen = None;
+            None
+        }
+    }
+}
+
+/// TMAP says the car is at or past where a driver begins the turn: a stop line
+/// still read as ahead is wrong, the desire goes.
+fn turn_map_passed(nav: &crate::types::Navigation, side: u8) -> bool {
+    nav.x_turn_info == i32::from(side) && nav.x_dist_to_turn <= if side == 1 { 0.0 } else { -6.0 }
+}
+
 fn turn_near(nav: &crate::types::Navigation, side: u8, v_ego: f64) -> bool {
     let distance = nav.x_dist_to_turn;
     let base = if side == 1 {
@@ -1967,6 +2031,44 @@ mod pocket_tests {
             run(&mut helper, &wait, 5);
             assert_eq!(helper.desire, side, "{kind}: kept after a distance jump");
         }
+    }
+
+    #[test]
+    fn a_seen_stop_line_holds_the_turn_desire_until_the_car_reaches_it() {
+        let mut helper = DesireHelper::new(false, None);
+        let mut near = input(20., "turn left", false);
+        near.navigation.x_turn_info = 1;
+        // TMAP alone would open at 18 m; the stop line is still 15 m ahead
+        near.navigation.x_dist_to_turn = 18.;
+        near.navigation.stop_line_m = Some(15.);
+        run(&mut helper, &near, 20);
+        assert_eq!(helper.desire, 0, "stop line 15 m ahead");
+        near.navigation.stop_line_m = Some(3.);
+        run(&mut helper, &near, 2);
+        assert_eq!(helper.desire, 1, "at the stop line");
+
+        // last seen 7 m ahead, then under the bonnet: reached after 0.3 s
+        let mut helper = DesireHelper::new(false, None);
+        let mut gone = input(20., "turn left", false);
+        gone.navigation.x_turn_info = 1;
+        gone.navigation.x_dist_to_turn = 25.;
+        gone.navigation.stop_line_m = Some(7.);
+        run(&mut helper, &gone, 10);
+        assert_eq!(helper.desire, 0);
+        gone.navigation.stop_line_m = None;
+        run(&mut helper, &gone, 3);
+        assert_eq!(helper.desire, 0, "lost for a moment");
+        run(&mut helper, &gone, 5);
+        assert_eq!(helper.desire, 1, "went under the bonnet");
+
+        // another junction's line (TMAP's point 50 m past it) is not used
+        let mut helper = DesireHelper::new(false, None);
+        let mut other = input(20., "turn left", false);
+        other.navigation.x_turn_info = 1;
+        other.navigation.x_dist_to_turn = 52.;
+        other.navigation.stop_line_m = Some(2.);
+        run(&mut helper, &other, 10);
+        assert_eq!(helper.desire, 0, "other junction's stop line");
     }
 
     #[test]

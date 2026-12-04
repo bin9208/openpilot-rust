@@ -112,6 +112,11 @@ pub struct Recognition {
     pub stop_line: bool,
     /// Image row of the stop line in the 960x540 view (0 top), -1 if none.
     pub stop_line_y: f64,
+    /// The same row in the road camera's full frame (drivingd turns it into a
+    /// distance with the calibration), -1 if none.
+    pub stop_line_row: f64,
+    pub frame_width: u32,
+    pub frame_height: u32,
     pub crosswalk: bool,
     pub crosswalk_y: f64,
     pub obstacles: Vec<Obstacle>,

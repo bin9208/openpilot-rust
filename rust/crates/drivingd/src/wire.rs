@@ -125,6 +125,8 @@ pub fn desire_input(
             current_lane: lane.map_or(0, |l| l.current),
             lanes_on_route: lane.map_or_else(Vec::new, |l| l.on_route.clone()),
             lane_distance: lane.map_or(0., |l| l.distance),
+            // Filled by the caller from xiaogeVision (md recognizer).
+            stop_line_m: None,
         },
         leads: [lead(radar.get_lead_left()?), lead(radar.get_lead_right()?)],
         objects: [

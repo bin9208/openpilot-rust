@@ -36,6 +36,8 @@ pub struct Sources<'a> {
     pub navigation: carrot_man::Reader<'a>,
     /// TMAP lane guidance, when a navigation app sends it.
     pub lane: Option<crate::bus::NavLane>,
+    /// The Carrot recognizer's stop line ahead, metres (md).
+    pub stop_line: Option<f64>,
     pub radar: radar_state::Reader<'a>,
     pub lateral_active: bool,
     pub live_lateral_delay: f64,
@@ -102,7 +104,7 @@ impl Publication {
         let model_valid = event.get_valid();
         indicator.valid &= model_valid;
         indicator.assistant_valid &= model_valid;
-        let input = wire::desire_input(
+        let mut input = wire::desire_input(
             sources.car,
             data?,
             sources.navigation,
@@ -111,6 +113,7 @@ impl Publication {
             sources.lateral_active,
             indicator,
         )?;
+        input.navigation.stop_line_m = sources.stop_line;
         self.desire.update(&input, config, command)?;
         let event::ModelV2(data) = model.get_root::<event::Builder>()?.which()? else {
             return Err(Error::Contract("model output event"));

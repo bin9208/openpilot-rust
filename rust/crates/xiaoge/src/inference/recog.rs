@@ -112,6 +112,18 @@ fn band(map: &[u8], class: u8, row_min_pixels: usize) -> Option<f64> {
     (rows > 0).then(|| (sum as f64 / rows as f64 + 0.5) * HEIGHT as f64 / MAP_ROWS as f64)
 }
 
+/// A row of the 960x540 view in the full camera frame: the view is the
+/// centred 16:9 crop scaled down (`Frame::rgb_planes_16x9`).
+fn source_row(width: usize, height: usize, view_row: f64) -> f64 {
+    let crop_h = if width * 9 >= height * 16 {
+        height
+    } else {
+        width * 9 / 16
+    };
+    let top = (height - crop_h.min(height)) / 2;
+    top as f64 + view_row * crop_h as f64 / HEIGHT as f64
+}
+
 fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
     let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
@@ -266,6 +278,14 @@ impl Recognizer {
         })();
         match result {
             Ok((mut lane, mut recognition)) => {
+                let layout = frame.layout();
+                recognition.frame_width = layout.width as u32;
+                recognition.frame_height = layout.height as u32;
+                recognition.stop_line_row = if recognition.stop_line {
+                    source_row(layout.width, layout.height, recognition.stop_line_y)
+                } else {
+                    -1.0
+                };
                 self.retry_at = None;
                 self.frames += 1;
                 lane.left_color = self.colours[0].update(lane.left_line, lane.left_color);
@@ -323,6 +343,15 @@ mod tests {
         assert!(lane.left_conf > 0.9 && lane.valid);
         assert!(!recognition.stop_line && !recognition.crosswalk);
         assert!(recognition.obstacles.is_empty());
+    }
+
+    #[test]
+    fn the_view_row_maps_into_the_full_frame() {
+        // 1928x1208: the 16:9 crop is rows 62..1146
+        assert!((source_row(1928, 1208, 0.0) - 62.0).abs() < 1e-9);
+        assert!((source_row(1928, 1208, 540.0) - 1146.0).abs() < 1e-9);
+        // 1344x760: 756 rows from row 2
+        assert!((source_row(1344, 760, 270.0) - 380.0).abs() < 1e-9);
     }
 
     #[test]

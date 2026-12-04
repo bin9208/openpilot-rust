@@ -454,6 +454,17 @@ pub fn run(
                     car: sources.car,
                     navigation: sources.navigation,
                     lane: bus::nav_lane(&subscribers.state).unwrap_or(None),
+                    stop_line: bus::stop_line(
+                        &subscribers.state,
+                        sources
+                            .calibration
+                            .get_rpy_calib()
+                            .ok()
+                            .filter(|rpy| rpy.len() == 3)
+                            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)]),
+                        f64::from(sources.car.get_v_ego()),
+                        process::monotonic(),
+                    ),
                     radar: sources.radar,
                     lateral_active: sources.control.get_lat_active(),
                     live_lateral_delay: sources.delay.get_lateral_delay().into(),

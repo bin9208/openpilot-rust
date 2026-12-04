@@ -199,6 +199,9 @@ pub struct Navigation {
     pub argument: String,
     pub x_turn_info: i32,
     pub x_dist_to_turn: f64,
+    /// The Carrot recognizer's stop line ahead, metres (md; None when not seen
+    /// or stale).
+    pub stop_line_m: Option<f64>,
     /// TMAP lane guidance (carrotNavi.laneCurrent) while fresh and visible:
     /// the lane count, the car's lane from the left (1-based), the lanes that
     /// keep to the route (`available` non-zero) and the distance to the guided
