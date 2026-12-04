@@ -341,6 +341,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"CanfdBlinkerTest", {CLEAR_ON_MANAGER_START, INT, "0"}},
     {"ClassicCgwBlinker", {PERSISTENT, BOOL, "0"}},
     {"ClassicCgwBlinkerTest", {CLEAR_ON_MANAGER_START, INT, "0"}},
+    {"ClassicBcmDiagScan", {PERSISTENT, INT, "0"}},
+    {"ClassicBcmDiagScanResult", {PERSISTENT, STRING}},
     {"CanfdDebug", {PERSISTENT, INT, "0"}},
 
     {"SoundVolumeAdjust", {PERSISTENT, INT, "100"}},

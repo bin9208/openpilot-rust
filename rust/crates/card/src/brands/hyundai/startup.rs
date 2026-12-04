@@ -54,6 +54,24 @@ pub fn init(state: &mut State, io: &mut impl StartupIo) -> Result<(), Error> {
             io,
         );
     }
+    if state.config.flags & f::CANFD == 0 && setting_int(&state.settings, super::bcm_scan::KEY)? > 0
+    {
+        // One run per request, even if card dies during the scan.
+        state.settings.put(super::bcm_scan::KEY, b"0")?;
+        let settings = &state.settings;
+        let _ = settings.put(super::bcm_scan::RESULT_KEY, b"running");
+        let outcome = super::bcm_scan::run(io, &super::bcm_scan::Plan::default(), |line| {
+            let _ = settings.put(
+                super::bcm_scan::RESULT_KEY,
+                format!("running: {line}").as_bytes(),
+            );
+        });
+        let summary = outcome.summary();
+        let _ = state
+            .settings
+            .put(super::bcm_scan::RESULT_KEY, summary.join("\n").as_bytes());
+        state.inputs.diagnostics.prints.extend(summary);
+    }
     Ok(())
 }
 

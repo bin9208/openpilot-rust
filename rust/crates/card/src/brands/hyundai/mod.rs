@@ -1,4 +1,5 @@
 pub mod authority;
+pub mod bcm_scan;
 pub mod blink_hold;
 pub mod bus;
 pub mod camera_sync;

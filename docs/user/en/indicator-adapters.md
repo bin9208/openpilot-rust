@@ -45,8 +45,18 @@ CGW1 is the status message the BCM broadcasts to other modules. Whether the exte
 |---|---|---|
 | Palisade | Works (exterior lamps) | joongyu01 carrot-wip-dev, 10-27 P test, 11-15 driving report |
 | K5 DL3 2021 | CGW1 alone: does not work (cluster and blind-spot display only) | joongyu01 carrot-wip-dev, 11-14 |
-| K5 DL3 2021 + `0x5B6` | Awaiting test (`ClassicCgwBlinkerTest` 3-6) | During a real flash `0x5B6` byte 2 = 0x10 left / 0x40 right, 0x50 on hazard (joongyu 11-14, 000002ac seg 2) |
+| K5 DL3 2021 (incl. `0x5B6`) | Does not work: 1-4 cluster and blind-spot display only, 5-6 no reaction | 12-04 P test (000002d1). Panda transmit records confirm CGW1 and `0x5B6` went out on the bus |
 | Ioniq Plug-in Hybrid 2020-22 | Awaiting test | CGW1 layout matches (logs), not tested on the car |
 
 After testing a new car, report the model, the P test result (exterior lamps / cluster only) and the drive log.
+
+<a id="classic-bcm-scan"></a>
+## Classic CAN body ECU diagnostic scan
+
+The next test for cars whose exterior lamps do not react to CGW1 (K5 DL3). A dealer tool lights the indicators through the BCM's actuation test. `ClassicBcmDiagScan` finds out whether the body ECU that takes those diagnostic commands answers on comma's bus, and which outputs it opens to a tester.
+
+- Set 1 and restart the car: it runs once at start and returns to 0. Use parked in P. It takes 15-25 minutes and openpilot is not ready meanwhile. It stops at once if a wheel moves.
+- Stage 1 only reads: TesterPresent and part information (F100/F187) on 0x700-0x7F7.
+- Stage 2 opens an extended session on body ECUs (part number 954xx/919xx or name IBU/BCM) and sends only 'return control' (`2F xxxx 00`, KWP `30 xx 00`) per identifier to see which outputs exist. No lamp or other output moves. Engine, transmission, ESC, airbag, MDPS, radar, camera and parking ECUs never get a session.
+- Results go to the log (rlog) and `ClassicBcmDiagScanResult`. Upload the logs afterwards. A test that actually lights the lamps comes after these results.
 
