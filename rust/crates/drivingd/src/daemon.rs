@@ -461,7 +461,7 @@ pub fn run(
                             .get_rpy_calib()
                             .ok()
                             .filter(|rpy| rpy.len() == 3)
-                            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)]),
+                            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from)),
                         f64::from(sources.car.get_v_ego()),
                         process::monotonic(),
                     ),
