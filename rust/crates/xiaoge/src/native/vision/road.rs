@@ -42,6 +42,12 @@ pub fn run(
         let result = (|| {
             shared.refresh(false)?;
             let compute_generation = shared.state()?.compute_generation;
+            if recognizer.is_none() {
+                diagnostics.recognizer(
+                    "no bundle",
+                    serde_json::json!({"lane_model": path, "expected": "recog/carrot_recog_v1.onnx"}),
+                );
+            }
             let recognize = recognizer.as_ref().is_some_and(Recognizer::due);
             let snapshot = {
                 let state = shared.state()?;
@@ -76,6 +82,12 @@ pub fn run(
                 let finished = platform::monotonic()?;
                 let thread_cpu_ms = (platform::thread_cpu()? - cpu) * 1000.0;
                 let status = recognizer.status();
+                match &outcome {
+                    Ok(_) => diagnostics.recognizer("ok", status.clone()),
+                    Err(error) => {
+                        diagnostics.recognizer(&format!("error: {error}"), status.clone())
+                    }
+                }
                 let mut state = shared.state()?;
                 if state.compute_generation != compute_generation {
                     return Ok(());
