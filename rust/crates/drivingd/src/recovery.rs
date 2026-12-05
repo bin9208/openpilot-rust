@@ -105,10 +105,13 @@ impl Recovery {
             && self.policy.healthy(now);
         self.health.observe(good);
         let was_stopped = self.policy.state == State::Stopped;
-        if self
-            .policy
-            .observe(now, published, work, dropped, self.task.is_some())
-        {
+        // A loaded startup worker waiting for handover is idle; only a load in
+        // progress can delay the internal model.
+        let loading = self
+            .task
+            .as_ref()
+            .is_some_and(|task| !(task.hold && task.ready()));
+        if self.policy.observe(now, published, work, dropped, loading) {
             if let Some(task) = &self.task {
                 task.cancelled.store(true, Ordering::Release);
             }
@@ -126,7 +129,10 @@ impl Recovery {
         may_join: bool,
     ) -> Result<Option<UsbModel>, Error> {
         if let Some(task) = &self.task {
-            if now - self.task_started >= TASK_SECONDS && self.policy.state != State::Stopped {
+            if now - self.task_started >= TASK_SECONDS
+                && !task.ready()
+                && self.policy.state != State::Stopped
+            {
                 self.policy.stop("cleanup_timeout");
                 task.cancelled.store(true, Ordering::Release);
                 self.save()?;
@@ -166,13 +172,17 @@ impl Recovery {
                 }
             }
         }
+        let startup = self.policy.starting();
         if self.policy.begin(now, present, self.task.is_some()) {
             // Persist consumption before any preparer thread or child can start.
             self.save()?;
             let preparation = self.preparation.clone();
-            self.task = Some(Task::start(Arc::clone(&self.health), move |cancel| {
-                preparation.prepare(cancel)
-            }));
+            let prepare = move |cancel| preparation.prepare(cancel, startup);
+            self.task = Some(if startup {
+                Task::start_held(Arc::clone(&self.health), prepare)
+            } else {
+                Task::start(Arc::clone(&self.health), prepare)
+            });
             self.task_started = now;
             self.event("retry_started", "internal model remains active");
         }
@@ -223,6 +233,7 @@ fn write(path: &Path, value: &impl serde::Serialize) -> Result<(), Error> {
 pub fn retryable(detail: &str, runtime: &str) -> bool {
     failure::gpu_transport_failure(detail)
         || failure::gpu_usb_link_failure(detail, runtime)
+        || failure::gpu_unreachable(detail)
         || detail == "precompiled eGPU worker timed out"
 }
 #[must_use]
@@ -241,6 +252,33 @@ pub fn retryable_preparation(detail: &str, runtime: &str) -> bool {
         || failure::gpu_bootloader_timeout(detail, "load")
         || pcie
 }
+/// JetlinkJoinDriving: the peer may also join while driving straight and
+/// steady: fresh controls, moving, the wheel within WARM_JOIN_STEER_DEG, no
+/// blinker and no desire (lane change or turn). The runtime adds that its
+/// shadow frames kept the peer's history warm.
+pub const WARM_JOIN_STEER_DEG: f64 = 5.;
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn may_join_warm(
+    enabled: bool,
+    now: f64,
+    valid: [bool; 3],
+    received: [f64; 3],
+    v_ego: f64,
+    steering_angle_deg: f64,
+    blinker: bool,
+    desire: u8,
+) -> bool {
+    enabled
+        && valid
+            .into_iter()
+            .zip(received)
+            .all(|(valid, received)| valid && (0. ..0.25).contains(&(now - received)))
+        && v_ego > 3.
+        && steering_angle_deg.abs() < WARM_JOIN_STEER_DEG
+        && !blinker
+        && desire == 0
+}
 #[must_use]
 pub fn may_join(
     now: f64,
@@ -255,4 +293,26 @@ pub fn may_join(
         .zip(received)
         .all(|(valid, received)| valid && (0. ..0.25).contains(&(now - received)))
         && ((standstill && v_ego.abs() < 0.01) || steering_pressed)
+}
+
+#[cfg(test)]
+mod warm_join_tests {
+    use super::may_join_warm;
+
+    #[test]
+    fn joins_warm_only_driving_straight_with_the_setting() {
+        let ok = |enabled, v, angle, blinker, desire| {
+            may_join_warm(enabled, 10., [true; 3], [9.9; 3], v, angle, blinker, desire)
+        };
+        assert!(ok(true, 25., 1.5, false, 0));
+        assert!(!ok(false, 25., 1.5, false, 0), "setting off");
+        assert!(!ok(true, 25., 8., false, 0), "in a curve");
+        assert!(!ok(true, 25., 1.5, true, 0), "blinker");
+        assert!(!ok(true, 25., 1.5, false, 3), "lane change desire");
+        assert!(!ok(true, 1., 1.5, false, 0), "creeping");
+        assert!(
+            !may_join_warm(true, 10., [true; 3], [9.5; 3], 25., 1.5, false, 0),
+            "stale controls"
+        );
+    }
 }
