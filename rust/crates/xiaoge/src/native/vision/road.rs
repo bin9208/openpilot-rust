@@ -45,7 +45,7 @@ pub fn run(
             if recognizer.is_none() {
                 diagnostics.recognizer(
                     "no bundle",
-                    serde_json::json!({"lane_model": path, "expected": "recog/carrot_recog_v1.onnx"}),
+                    serde_json::json!({"lane_model": path, "expected": "recog/carrot_lane_v2.onnx"}),
                 );
             }
             let recognize = recognizer.as_ref().is_some_and(Recognizer::due);
@@ -95,7 +95,9 @@ pub fn run(
                 state.recognition_status = status;
                 // Refused or failed: nothing runs instead; the last result
                 // ages out (lane 4 s, recognizer 1.5 s).
-                let Ok((lane, recognition)) = outcome else {
+                // An obstacle frame (Ok(None)) brings no lane result; its
+                // obstacles ride along with the next lane results.
+                let Ok(Some((lane, recognition))) = outcome else {
                     return Ok(());
                 };
                 state.metrics[1].record(Timing {

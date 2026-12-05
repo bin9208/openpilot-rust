@@ -1,10 +1,12 @@
-//! The carrot recognizer (AI Hub trained: lane colour and type, crosswalk,
-//! stop line, road obstacles) as one ONNX model on the Jetlink App's GPU.
-//! On md it is the road camera's only model: it runs whenever its bundle is
-//! installed, whatever `OnnxComputeMode` says (that now only places the BSD
-//! model). It runs whenever the last reply is back, so a fast App gives it
-//! every road frame and a slow one fewer; a refused frame waits 1 s and
-//! nothing runs instead. Obstacles are reported only, nothing acts on them.
+//! The carrot recognizer (AI Hub trained) on the Jetlink App's GPU, as two
+//! models: lanes (colour and type, crosswalk, stop line) on every reply, and
+//! road obstacles on one frame every `OBSTACLE_EVERY`. One combined model
+//! took 1.1 s a frame on a phone GPU (most replies timed out) and the GPU
+//! broke its top-300 selection (scores of 1.62); the obstacle model now
+//! returns every candidate and the comma picks them.
+//! On md it is the road camera's only model, whatever `OnnxComputeMode` says.
+//! A refused frame waits 1 s and nothing runs instead. Obstacles are reported
+//! only, nothing acts on them.
 use super::remote::Remote;
 use crate::{
     lane::{Obstacle, Recognition, ResultData},
@@ -17,7 +19,8 @@ use std::{
 };
 
 /// Beside xiaoge's other models, unpacked from `device-inputs/recog.tar.zst.*`.
-pub const FILE: &str = "recog/carrot_recog_v1.onnx";
+pub const FILE: &str = "recog/carrot_lane_v2.onnx";
+pub const OBSTACLE_FILE: &str = "recog/carrot_obst_v2.onnx";
 const WIDTH: usize = 960;
 const HEIGHT: usize = 540;
 /// The model's input height: 540 rows and 4 it ignores.
@@ -26,9 +29,16 @@ const ROWS: usize = 544;
 const MAP_W: usize = 192;
 const MAP_H: usize = 112;
 const MAP_ROWS: usize = 108;
-const DET_ROWS: usize = 300;
+/// FCOS locations at 960x544 (strides 8 to 128).
+const DET_ROWS: usize = 68 * 120 + 34 * 60 + 17 * 30 + 9 * 15 + 5 * 8;
+const DET_CLASSES: usize = 10;
 /// Longest wait for one reply; a slower App simply runs it less often.
 const TIMEOUT: Duration = Duration::from_millis(1000);
+/// The obstacle model is the heavy one: one frame in this, with its own wait.
+const OBSTACLE_EVERY: Duration = Duration::from_secs(2);
+const OBSTACLE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Obstacles shown with the lane results until they are this old.
+const OBSTACLE_KEEP: Duration = Duration::from_secs(3);
 /// After a refused or failed frame (App busy, hot, shedding, old App).
 const RETRY: Duration = Duration::from_secs(1);
 const OBSTACLE_SCORE: f32 = 0.4;
@@ -135,18 +145,27 @@ fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
     }
 }
 
-/// Rows of [x0, y0, x1, y1, score, class], best first: per-class NMS.
-fn obstacles(rows: &[f32]) -> Vec<Obstacle> {
+/// Every location's box `[x0, y0, x1, y1]` and per-class scores: the best
+/// class over the threshold, best first, per-class NMS. A score outside 0..1
+/// is a broken reply, not an obstacle.
+fn obstacles(boxes: &[f32], scores: &[f32]) -> Vec<Obstacle> {
+    let mut best: Vec<(f32, usize, usize)> = scores
+        .chunks_exact(DET_CLASSES)
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let (class, &score) = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+            (score >= OBSTACLE_SCORE && score <= 1.0).then_some((score, class + 1, index))
+        })
+        .collect();
+    best.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut kept: Vec<Obstacle> = Vec::new();
-    for row in rows.chunks_exact(6) {
-        let score = row[4];
-        if !(score >= OBSTACLE_SCORE) || kept.len() >= MAX_OBSTACLES {
-            continue;
+    for (score, class, index) in best {
+        if kept.len() >= MAX_OBSTACLES {
+            break;
         }
-        let class = row[5].round();
-        if !(1.0..=10.0).contains(&class) {
+        let Some(row) = boxes.get(index * 4..index * 4 + 4) else {
             continue;
-        }
+        };
         let candidate = Obstacle {
             class: class as u8,
             score: (f64::from(score) * 1000.0).round() / 1000.0,
@@ -162,15 +181,25 @@ fn obstacles(rows: &[f32]) -> Vec<Obstacle> {
     kept
 }
 
+/// The obstacle model's reply.
+pub fn decode_obstacles(outputs: &[Tensor]) -> Result<Vec<Obstacle>, String> {
+    let boxes = outputs
+        .iter()
+        .find(|t| t.view().shape() == [1, DET_ROWS as i32, 4])
+        .ok_or("no obstacle boxes in the reply")?;
+    let scores = outputs
+        .iter()
+        .find(|t| t.view().shape() == [1, DET_ROWS as i32, DET_CLASSES as i32])
+        .ok_or("no obstacle scores in the reply")?;
+    Ok(obstacles(boxes.view().values(), scores.view().values()))
+}
+
+/// The lane model's reply (obstacles come from the other model).
 pub fn decode(outputs: &[Tensor]) -> Result<(ResultData, Recognition), String> {
     let lane = outputs
         .iter()
         .find(|t| t.view().shape() == [1, MAP_H as i32, MAP_W as i32])
         .ok_or("no lane map in the reply")?;
-    let det = outputs
-        .iter()
-        .find(|t| t.view().shape() == [1, DET_ROWS as i32, 6])
-        .ok_or("no obstacles in the reply")?;
     let map: Vec<u8> = lane
         .view()
         .values()
@@ -203,7 +232,6 @@ pub fn decode(outputs: &[Tensor]) -> Result<(ResultData, Recognition), String> {
         stop_line_y: stop.unwrap_or(-1.0),
         crosswalk: crosswalk.is_some(),
         crosswalk_y: crosswalk.unwrap_or(-1.0),
-        obstacles: obstacles(det.view().values()),
         ..Recognition::default()
     };
     Ok((lane, recognition))
@@ -242,8 +270,12 @@ impl Colour {
 
 pub struct Recognizer {
     path: PathBuf,
+    obstacle_path: Option<PathBuf>,
     remote: Remote,
     retry_at: Option<Instant>,
+    obstacle_at: Instant,
+    /// The last obstacles and when they came.
+    obstacles: Option<(Instant, Vec<Obstacle>, f64)>,
     colours: [Colour; 2],
     pub frames: u64,
 }
@@ -251,11 +283,16 @@ pub struct Recognizer {
 impl Recognizer {
     /// `None` when the bundle is not installed.
     pub fn find(lane_model: &Path) -> Option<Self> {
-        let path = lane_model.parent()?.join(FILE);
+        let assets = lane_model.parent()?;
+        let path = assets.join(FILE);
+        let obstacle_path = Some(assets.join(OBSTACLE_FILE)).filter(|p| p.is_file());
         path.is_file().then(|| Self {
             path,
+            obstacle_path,
             remote: Remote::default(),
             retry_at: None,
+            obstacle_at: Instant::now(),
+            obstacles: None,
             colours: [Colour::default(); 2],
             frames: 0,
         })
@@ -266,11 +303,36 @@ impl Recognizer {
         self.retry_at.is_none_or(|at| Instant::now() >= at)
     }
 
-    pub fn run(&mut self, frame: &Frame<'_>) -> Result<(ResultData, Recognition), String> {
+    /// One frame to the obstacle model (every `OBSTACLE_EVERY`), else to the
+    /// lane model. `Ok(None)` after an obstacle frame: no new lane result.
+    pub fn run(&mut self, frame: &Frame<'_>) -> Result<Option<(ResultData, Recognition)>, String> {
         let started = Instant::now();
+        if let Some(path) = self
+            .obstacle_path
+            .clone()
+            .filter(|_| started >= self.obstacle_at)
+        {
+            self.obstacle_at = started + OBSTACLE_EVERY;
+            let result = (|| {
+                let input = tensor(frame).map_err(|e| e.to_string())?;
+                let names = ["boxes".to_owned(), "scores".to_owned()];
+                let outputs =
+                    self.remote
+                        .run_with_timeout(&path, input.view(), &names, OBSTACLE_TIMEOUT)?;
+                decode_obstacles(&outputs)
+            })();
+            let ms = (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+            return match result {
+                Ok(found) => {
+                    self.obstacles = Some((Instant::now(), found, ms));
+                    Ok(None)
+                }
+                Err(error) => Err(format!("obstacles: {error}")),
+            };
+        }
         let result = (|| {
             let input = tensor(frame).map_err(|e| e.to_string())?;
-            let names = ["lane".to_owned(), "det".to_owned()];
+            let names = ["lane".to_owned()];
             let outputs =
                 self.remote
                     .run_with_timeout(&self.path, input.view(), &names, TIMEOUT)?;
@@ -278,6 +340,12 @@ impl Recognizer {
         })();
         match result {
             Ok((mut lane, mut recognition)) => {
+                if let Some((at, found, ms)) = &self.obstacles {
+                    if at.elapsed() <= OBSTACLE_KEEP {
+                        recognition.obstacles = found.clone();
+                        recognition.obstacle_ms = *ms;
+                    }
+                }
                 let layout = frame.layout();
                 recognition.frame_width = layout.width as u32;
                 recognition.frame_height = layout.height as u32;
@@ -292,7 +360,7 @@ impl Recognizer {
                 lane.right_color = self.colours[1].update(lane.right_line, lane.right_color);
                 recognition.run_ms = (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
                 recognition.device = self.remote.device().unwrap_or_default().to_owned();
-                Ok((lane, recognition))
+                Ok(Some((lane, recognition)))
             }
             Err(error) => {
                 self.retry_at = Some(Instant::now() + RETRY);
@@ -304,6 +372,10 @@ impl Recognizer {
     pub fn status(&self) -> serde_json::Value {
         let mut status = self.remote.status();
         status["model"] = serde_json::json!(self.path.to_string_lossy());
+        status["obstacle_model"] = serde_json::json!(self
+            .obstacle_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()));
         status
     }
 }
@@ -318,12 +390,21 @@ mod tests {
             .collect()
     }
 
-    fn outputs(map: Vec<f32>, det: Vec<f32>) -> Vec<Tensor> {
-        let mut rows = det;
-        rows.resize(DET_ROWS * 6, 0.0);
+    fn outputs(map: Vec<f32>, _unused: Vec<f32>) -> Vec<Tensor> {
+        vec![Tensor::from_parts(vec![1, MAP_H as i32, MAP_W as i32], map).unwrap()]
+    }
+
+    /// The obstacle model's reply with `found` = (location, box, class 1..10, score).
+    fn obstacle_outputs(found: &[(usize, [f32; 4], usize, f32)]) -> Vec<Tensor> {
+        let mut boxes = vec![0.0; DET_ROWS * 4];
+        let mut scores = vec![0.01; DET_ROWS * DET_CLASSES];
+        for &(at, bbox, class, score) in found {
+            boxes[at * 4..at * 4 + 4].copy_from_slice(&bbox);
+            scores[at * DET_CLASSES + class - 1] = score;
+        }
         vec![
-            Tensor::from_parts(vec![1, MAP_H as i32, MAP_W as i32], map).unwrap(),
-            Tensor::from_parts(vec![1, DET_ROWS as i32, 6], rows).unwrap(),
+            Tensor::from_parts(vec![1, DET_ROWS as i32, 4], boxes).unwrap(),
+            Tensor::from_parts(vec![1, DET_ROWS as i32, DET_CLASSES as i32], scores).unwrap(),
         ]
     }
 
@@ -371,17 +452,18 @@ mod tests {
 
     #[test]
     fn obstacles_keep_the_best_box_per_class_overlap_and_drop_low_scores() {
-        let det = vec![
-            100., 100., 200., 300., 0.9, 2., // person
-            105., 102., 198., 305., 0.8, 2., // same person again
-            105., 102., 198., 305., 0.7, 5., // a cone at the same place
-            400., 300., 420., 330., 0.3, 5., // too unsure
-        ];
-        let map = map_with(|_, _| 0);
-        let (_, recognition) = decode(&outputs(map, det)).unwrap();
-        let classes: Vec<_> = recognition.obstacles.iter().map(|o| o.class).collect();
+        let found = decode_obstacles(&obstacle_outputs(&[
+            (9000, [105., 102., 198., 305.], 2, 0.8), // same person again
+            (40, [100., 100., 200., 300.], 2, 0.9),   // person (best, later row)
+            (41, [105., 102., 198., 305.], 5, 0.7),   // a cone at the same place
+            (42, [400., 300., 420., 330.], 5, 0.3),   // too unsure
+            (43, [500., 300., 520., 330.], 5, 1.62),  // a broken reply, not a cone
+        ]))
+        .unwrap();
+        let classes: Vec<_> = found.iter().map(|o| o.class).collect();
         assert_eq!(classes, [2, 5]);
-        assert_eq!(recognition.obstacles[0].bbox, [100., 100., 200., 300.]);
+        assert_eq!(found[0].bbox, [100., 100., 200., 300.]);
+        assert!(decode_obstacles(&outputs(map_with(|_, _| 0), vec![])).is_err());
     }
 
     #[test]

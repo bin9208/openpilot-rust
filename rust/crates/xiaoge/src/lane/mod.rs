@@ -121,5 +121,7 @@ pub struct Recognition {
     pub crosswalk_y: f64,
     pub obstacles: Vec<Obstacle>,
     pub run_ms: f64,
+    /// The obstacle model's last round trip (it runs every 2 s).
+    pub obstacle_ms: f64,
     pub device: String,
 }
