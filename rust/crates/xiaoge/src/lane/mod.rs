@@ -99,7 +99,8 @@ pub fn select(candidates: &[Candidate]) -> Result<ResultData, Error> {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Obstacle {
     /// 1 animal, 2 person, 3 bag, 4 work-zone sign, 5 cone, 6 box, 7 rock,
-    /// 8 pothole, 9 patched pothole, 10 manhole.
+    /// 8 pothole, 9 patched pothole, 10 manhole; vehicles 11 car, 12 bus or
+    /// truck, 13 motorbike or bicycle.
     pub class: u8,
     pub score: f64,
     /// x0, y0, x1, y1 in the 960x540 view of the road camera's centre 16:9.
@@ -120,6 +121,8 @@ pub struct Recognition {
     pub crosswalk: bool,
     pub crosswalk_y: f64,
     pub obstacles: Vec<Obstacle>,
+    /// Vehicles from the same model (classes 11-13), kept apart from obstacles.
+    pub vehicles: Vec<Obstacle>,
     pub run_ms: f64,
     /// The obstacle model's last round trip (it runs every 2 s).
     pub obstacle_ms: f64,

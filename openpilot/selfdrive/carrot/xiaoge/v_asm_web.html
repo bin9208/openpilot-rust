@@ -496,16 +496,18 @@ function redrawLane(){
 }
 
 // Carrot recognizer (Jetlink App): the road snapshot is the 960x540 colour view it reads.
-const obstacleNames=["","동물","사람","봉투","공사표지","라바콘","상자","돌","포트홀","메운포트홀","맨홀"];
+const obstacleNames=["","동물","사람","봉투","공사표지","라바콘","상자","돌","포트홀","메운포트홀","맨홀","승용차","대형차","이륜차"];
 function drawRecognizer(){
   const r=lastStatus&&lastStatus.recognizer&&lastStatus.recognizer.lastResult;
   if(!r||canvasLane.width!==960)return;
   const c=ctxLane;
   c.lineWidth=3;c.font="18px sans-serif";
-  for(const o of r.obstacles||[]){
-    const [x0,y0,x1,y1]=o.bbox;
-    c.strokeStyle="#ff3b30";c.strokeRect(x0,y0,x1-x0,y1-y0);
-    c.fillStyle="#ff3b30";c.fillText((obstacleNames[o.class]||o.class)+" "+o.score.toFixed(2),x0+2,Math.max(46,y0-4));
+  for(const [list,colour] of [[r.vehicles,"#0a84ff"],[r.obstacles,"#ff3b30"]]){
+    for(const o of list||[]){
+      const [x0,y0,x1,y1]=o.bbox;
+      c.strokeStyle=colour;c.strokeRect(x0,y0,x1-x0,y1-y0);
+      c.fillStyle=colour;c.fillText((obstacleNames[o.class]||o.class)+" "+o.score.toFixed(2),x0+2,Math.max(46,y0-4));
+    }
   }
   if(r.stopLine){
     c.strokeStyle="#ffffff";c.setLineDash([12,8]);c.beginPath();c.moveTo(240,r.stopLineY);c.lineTo(720,r.stopLineY);c.stroke();c.setLineDash([]);

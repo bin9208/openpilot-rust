@@ -5,8 +5,8 @@
 //! broke its top-300 selection (scores of 1.62); the obstacle model now
 //! returns every candidate and the comma picks them.
 //! On md it is the road camera's only model, whatever `OnnxComputeMode` says.
-//! A refused frame waits 1 s and nothing runs instead. Obstacles are reported
-//! only, nothing acts on them.
+//! A refused frame waits 1 s and nothing runs instead. Obstacles and vehicles
+//! are reported only, nothing acts on them.
 use super::remote::Remote;
 use crate::{
     lane::{Obstacle, Recognition, ResultData},
@@ -20,7 +20,7 @@ use std::{
 
 /// Beside xiaoge's other models, unpacked from `device-inputs/recog.tar.zst.*`.
 pub const FILE: &str = "recog/carrot_lane_v2.onnx";
-pub const OBSTACLE_FILE: &str = "recog/carrot_obst_v2.onnx";
+pub const OBSTACLE_FILE: &str = "recog/carrot_obst_v3.onnx";
 const WIDTH: usize = 960;
 const HEIGHT: usize = 540;
 /// The model's input height: 540 rows and 4 it ignores.
@@ -31,7 +31,11 @@ const MAP_H: usize = 112;
 const MAP_ROWS: usize = 108;
 /// FCOS locations at 960x544 (strides 8 to 128).
 const DET_ROWS: usize = 68 * 120 + 34 * 60 + 17 * 30 + 9 * 15 + 5 * 8;
-const DET_CLASSES: usize = 10;
+/// 10 AI Hub road classes, then 11 car, 12 bus/truck, 13 motorbike/bicycle
+/// (v3: taught vehicles so far cars are no longer called boxes or rocks).
+const DET_CLASSES: usize = 13;
+const FIRST_VEHICLE: usize = 11;
+const PERSON: usize = 2;
 /// Longest wait for one reply; a slower App simply runs it less often.
 const TIMEOUT: Duration = Duration::from_millis(1000);
 /// The obstacle model is the heavy one: one frame in this, with its own wait.
@@ -42,7 +46,11 @@ const OBSTACLE_KEEP: Duration = Duration::from_secs(3);
 /// After a refused or failed frame (App busy, hot, shedding, old App).
 const RETRY: Duration = Duration::from_secs(1);
 const OBSTACLE_SCORE: f32 = 0.4;
+/// v3 still puts a few 0.4-0.5 person boxes on walls and empty road; at 0.6
+/// the NAS drives showed real people.
+const PERSON_SCORE: f32 = 0.6;
 const OBSTACLE_IOU: f64 = 0.5;
+/// Each, for obstacles and for vehicles.
 const MAX_OBSTACLES: usize = 16;
 /// A side's colour changes only after this many agreeing results.
 const COLOR_RESULTS: u8 = 3;
@@ -145,23 +153,35 @@ fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
     }
 }
 
+pub fn is_vehicle(class: u8) -> bool {
+    usize::from(class) >= FIRST_VEHICLE
+}
+
 /// Every location's box `[x0, y0, x1, y1]` and per-class scores: the best
-/// class over the threshold, best first, per-class NMS. A score outside 0..1
-/// is a broken reply, not an obstacle.
+/// class over its threshold, best first, per-class NMS, at most
+/// `MAX_OBSTACLES` obstacles and as many vehicles. A score outside 0..1 is a
+/// broken reply, not an obstacle.
 fn obstacles(boxes: &[f32], scores: &[f32]) -> Vec<Obstacle> {
     let mut best: Vec<(f32, usize, usize)> = scores
         .chunks_exact(DET_CLASSES)
         .enumerate()
         .filter_map(|(index, row)| {
             let (class, &score) = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
-            (score >= OBSTACLE_SCORE && score <= 1.0).then_some((score, class + 1, index))
+            let least = if class + 1 == PERSON {
+                PERSON_SCORE
+            } else {
+                OBSTACLE_SCORE
+            };
+            (score >= least && score <= 1.0).then_some((score, class + 1, index))
         })
         .collect();
     best.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut kept: Vec<Obstacle> = Vec::new();
+    let mut counts = [0usize; 2];
     for (score, class, index) in best {
-        if kept.len() >= MAX_OBSTACLES {
-            break;
+        let kind = usize::from(class >= FIRST_VEHICLE);
+        if counts[kind] >= MAX_OBSTACLES {
+            continue;
         }
         let Some(row) = boxes.get(index * 4..index * 4 + 4) else {
             continue;
@@ -176,6 +196,7 @@ fn obstacles(boxes: &[f32], scores: &[f32]) -> Vec<Obstacle> {
             .all(|o| o.class != candidate.class || iou(&o.bbox, &candidate.bbox) < OBSTACLE_IOU)
         {
             kept.push(candidate);
+            counts[kind] += 1;
         }
     }
     kept
@@ -342,7 +363,9 @@ impl Recognizer {
             Ok((mut lane, mut recognition)) => {
                 if let Some((at, found, ms)) = &self.obstacles {
                     if at.elapsed() <= OBSTACLE_KEEP {
-                        recognition.obstacles = found.clone();
+                        let (vehicles, obstacles) = found.iter().partition(|o| is_vehicle(o.class));
+                        recognition.obstacles = obstacles;
+                        recognition.vehicles = vehicles;
                         recognition.obstacle_ms = *ms;
                     }
                 }
@@ -394,7 +417,7 @@ mod tests {
         vec![Tensor::from_parts(vec![1, MAP_H as i32, MAP_W as i32], map).unwrap()]
     }
 
-    /// The obstacle model's reply with `found` = (location, box, class 1..10, score).
+    /// The obstacle model's reply with `found` = (location, box, class 1..13, score).
     fn obstacle_outputs(found: &[(usize, [f32; 4], usize, f32)]) -> Vec<Tensor> {
         let mut boxes = vec![0.0; DET_ROWS * 4];
         let mut scores = vec![0.01; DET_ROWS * DET_CLASSES];
@@ -464,6 +487,26 @@ mod tests {
         assert_eq!(classes, [2, 5]);
         assert_eq!(found[0].bbox, [100., 100., 200., 300.]);
         assert!(decode_obstacles(&outputs(map_with(|_, _| 0), vec![])).is_err());
+    }
+
+    #[test]
+    fn people_need_a_surer_score_and_vehicles_are_told_apart() {
+        let found = decode_obstacles(&obstacle_outputs(&[
+            (10, [100., 100., 140., 200.], 2, 0.55), // person, not sure enough
+            (11, [300., 100., 340., 200.], 2, 0.65), // person
+            (12, [500., 200., 600., 280.], 11, 0.9), // car
+            (13, [700., 200., 800., 300.], 12, 0.5), // truck
+            (14, [800., 300., 820., 320.], 7, 0.45), // rock
+        ]))
+        .unwrap();
+        let classes: Vec<_> = found.iter().map(|o| o.class).collect();
+        assert_eq!(classes, [11, 2, 12, 7]);
+        let vehicles: Vec<_> = found
+            .iter()
+            .filter(|o| is_vehicle(o.class))
+            .map(|o| o.class)
+            .collect();
+        assert_eq!(vehicles, [11, 12]);
     }
 
     #[test]
