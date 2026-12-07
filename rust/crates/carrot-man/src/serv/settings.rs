@@ -36,6 +36,10 @@ pub struct Settings {
     /// ATC lane change toward a turn; see gap.rs.
     #[serde(default)]
     pub atc_gap_seek: bool,
+    /// AtcMerge (default on): one ATC lane change from an on-ramp into the
+    /// main line where the node-link's ramp meets it; see merge.rs.
+    #[serde(default)]
+    pub atc_merge: bool,
     pub curve_lower_limit: f64,
     /// AutoCurveSpeedTurnLowerLimit (km/h, 0 = off): the vision and route
     /// curve floor near an intersection turn, in place of curve_lower_limit.
@@ -116,6 +120,7 @@ impl Settings {
                 .unwrap_or(8.)
                 .clamp(3., 15.),
             atc_gap_seek: params.get("AtcGapSeek")?.is_some() && integer("AtcGapSeek")? == 1,
+            atc_merge: params.get("AtcMerge")?.is_none() || integer("AtcMerge")? == 1,
             curve_lower_limit: num_traits::ToPrimitive::to_f64(&curve_lower)
                 .ok_or(crate::Error::Contract("curve lower limit conversion"))?,
             // Unset or unreadable means off: the ordinary floor everywhere.

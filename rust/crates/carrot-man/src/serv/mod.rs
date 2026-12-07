@@ -2,6 +2,7 @@ mod detection;
 pub mod fork_cancel;
 mod gap;
 mod gas;
+pub mod merge;
 mod gps;
 mod projection;
 pub mod settings;
@@ -52,6 +53,9 @@ pub struct CarrotServ {
     /// AtcGapSeek state (gap.rs).
     #[serde(skip)]
     pub gap: gap::GapSeek,
+    /// On-ramp merge state (merge.rs).
+    #[serde(skip)]
+    pub merge: merge::Merge,
 }
 
 /// How long the turn floor outlives ATC's last "turn left/right": the
@@ -64,6 +68,7 @@ impl CarrotServ {
         Self {
             corner_peak: 0.,
             gap: gap::GapSeek::default(),
+            merge: merge::Merge::default(),
             nav: NavigationState::default(),
             speed: SpeedState::default(),
             gps: GpsState {
