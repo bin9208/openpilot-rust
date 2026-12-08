@@ -26,7 +26,13 @@ pub const TOPICS: &[&str] = &[
     // xiaogeVision (Carrot recognizer): the stop line for the turn desire.
     "customReservedRawData0",
 ];
-pub const OUTPUTS: &[&str] = &["modelV2", "drivingModelData", "cameraOdometry"];
+pub const OUTPUTS: &[&str] = &[
+    "modelV2",
+    "drivingModelData",
+    "cameraOdometry",
+    // NOO input v0 (`crate::noo`), 5 Hz while navigation or the recognizer is alive.
+    "nooInput",
+];
 
 pub struct Inputs<'a> {
     pub device: device_state::Reader<'a>,
