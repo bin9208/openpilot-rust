@@ -127,6 +127,8 @@ pub fn desire_input(
             lane_distance: lane.map_or(0., |l| l.distance),
             // Filled by the caller from xiaogeVision (md recognizer).
             stop_line_m: None,
+            // Filled by the caller from the NOO aux head.
+            noo_line_block: [false; 2],
         },
         leads: [lead(radar.get_lead_left()?), lead(radar.get_lead_right()?)],
         objects: [

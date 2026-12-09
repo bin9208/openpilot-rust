@@ -39,6 +39,8 @@ pub struct Sources<'a> {
     /// The Carrot recognizer's stop line ahead, metres (md).
     pub stop_line: Option<f64>,
     pub radar: radar_state::Reader<'a>,
+    /// NOO aux head: solid or yellow line on the left, right (NooLaneLineGuard).
+    pub noo_line_block: [bool; 2],
     pub lateral_active: bool,
     pub live_lateral_delay: f64,
     /// Freshness-only observer inputs; `valid` is joined with modelV2 here.
@@ -114,6 +116,7 @@ impl Publication {
             indicator,
         )?;
         input.navigation.stop_line_m = sources.stop_line;
+        input.navigation.noo_line_block = sources.noo_line_block;
         self.desire.update(&input, config, command)?;
         let event::ModelV2(data) = model.get_root::<event::Builder>()?.which()? else {
             return Err(Error::Contract("model output event"));
