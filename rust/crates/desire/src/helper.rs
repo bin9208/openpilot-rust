@@ -23,6 +23,8 @@ pub struct DesireHelper {
     pub lane_change_direction: u8,
     /// This frame's lane change waited on NooLaneLineGuard.
     pub noo_line_blocked: bool,
+    /// This frame's left turn desire waited on the NOO model's yellow centre line.
+    pub noo_turn_held: bool,
     pub lane_change_timer: f64,
     pub lane_change_ll_prob: f64,
     pub lane_change_delay: f64,
@@ -168,6 +170,7 @@ impl Default for DesireHelper {
             lane_change_state: State::Off,
             lane_change_direction: 0,
             noo_line_blocked: false,
+            noo_turn_held: false,
             lane_change_timer: 0.0,
             lane_change_ll_prob: 1.0,
             lane_change_delay: 0.0,
@@ -830,6 +833,7 @@ impl DesireHelper {
         input.validate()?;
         self.frame = self.frame.wrapping_add(1);
         self.noo_line_blocked = false;
+        self.noo_turn_held = false;
         if self.frame.is_multiple_of(100) {
             self.config = config();
         }
@@ -1197,10 +1201,19 @@ impl DesireHelper {
                 } else if !self.turn_near_open {
                     // md: the recognizer's stop line decides when it is seen;
                     // TMAP's distance only without one.
-                    self.turn_near_open = match self.stop_line_gate(&input.navigation, side) {
+                    let open = match self.stop_line_gate(&input.navigation, side) {
                         Some(open) => open || turn_map_passed(&input.navigation, side),
                         None => turn_near(&input.navigation, side, car.v_ego),
                     };
+                    // A left turn crossed the centre line before the junction
+                    // (driver reports, 2026-12): while the NOO model still sees
+                    // the yellow line on the left the car is before the stop
+                    // line; TMAP's turn point lets it go anyway.
+                    self.noo_turn_held = open
+                        && side == 1
+                        && input.navigation.noo_left_yellow == Some(true)
+                        && !turn_map_passed(&input.navigation, side);
+                    self.turn_near_open = open && !self.noo_turn_held;
                 }
                 if self.turn_disable_count > 0 {
                     self.turn_direction = 0;
@@ -2219,6 +2232,44 @@ mod pocket_tests {
             run(&mut helper, &wait, 5);
             assert_eq!(helper.desire, side, "{kind}: kept after a distance jump");
         }
+    }
+
+    #[test]
+    fn a_left_turn_waits_while_the_noo_model_sees_the_centre_line() {
+        let mut helper = DesireHelper::new(false, None);
+        let mut near = input(20., "turn left", false);
+        near.navigation.x_turn_info = 1;
+        near.navigation.x_dist_to_turn = 18.;
+        near.navigation.stop_line_m = Some(3.);
+        near.navigation.noo_left_yellow = Some(true);
+        run(&mut helper, &near, 10);
+        assert_eq!(
+            helper.desire, 0,
+            "stop line reached but the yellow line is still on the left"
+        );
+        assert!(helper.noo_turn_held);
+        // The centre line ends: into the junction.
+        near.navigation.noo_left_yellow = Some(false);
+        run(&mut helper, &near, 2);
+        assert_eq!(helper.desire, 1);
+
+        // TMAP's turn point lets it go whatever the line.
+        let mut helper = DesireHelper::new(false, None);
+        let mut at = input(20., "turn left", false);
+        at.navigation.x_turn_info = 1;
+        at.navigation.x_dist_to_turn = 0.;
+        at.navigation.noo_left_yellow = Some(true);
+        run(&mut helper, &at, 3);
+        assert_eq!(helper.desire, 1);
+
+        // Without the aux head (None) nothing changes; right turns are not held.
+        let mut helper = DesireHelper::new(false, None);
+        let mut right = input(20., "turn right", false);
+        right.navigation.x_turn_info = 2;
+        right.navigation.x_dist_to_turn = 5.;
+        right.navigation.noo_left_yellow = Some(true);
+        run(&mut helper, &right, 3);
+        assert_eq!(helper.desire, 2);
     }
 
     #[test]

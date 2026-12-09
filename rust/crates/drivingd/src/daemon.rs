@@ -463,10 +463,14 @@ pub fn run(
         if let Some(prediction) = prediction {
             // NooLaneLineGuard: no block on a frame without the aux head.
             let mut noo_line_block = [false; 2];
+            // With the aux head its stop line (three sightings, dead-reckoned) times
+            // the turn desire instead of the phone recognizer's.
+            let mut noo_turn: Option<(Option<f64>, bool)> = None;
             if let Some(aux) = prediction.noo_aux.as_ref() {
                 let aux_now = process::monotonic();
                 let out = noo_aux_filter.update(aux, f64::from(sources.car.get_v_ego()), aux_now);
                 noo_line_block = out.line_block;
+                noo_turn = Some((out.stop_m, out.line_probs[4] >= noo_aux::TURN_YELLOW_PROB));
                 publishers.send(
                     "nooAux",
                     &noo_aux::message(
@@ -510,19 +514,23 @@ pub fn run(
                     car: sources.car,
                     navigation: sources.navigation,
                     lane: bus::nav_lane(&subscribers.state).unwrap_or(None),
-                    stop_line: bus::stop_line(
-                        &subscribers.state,
-                        sources
-                            .calibration
-                            .get_rpy_calib()
-                            .ok()
-                            .filter(|rpy| rpy.len() == 3)
-                            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from)),
-                        f64::from(sources.car.get_v_ego()),
-                        process::monotonic(),
-                    ),
+                    stop_line: match noo_turn {
+                        Some((stop_m, _)) => stop_m,
+                        None => bus::stop_line(
+                            &subscribers.state,
+                            sources
+                                .calibration
+                                .get_rpy_calib()
+                                .ok()
+                                .filter(|rpy| rpy.len() == 3)
+                                .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from)),
+                            f64::from(sources.car.get_v_ego()),
+                            process::monotonic(),
+                        ),
+                    },
                     radar: sources.radar,
                     noo_line_block,
+                    noo_left_yellow: noo_turn.map(|(_, yellow)| yellow),
                     lateral_active: sources.control.get_lat_active(),
                     live_lateral_delay: sources.delay.get_lateral_delay().into(),
                     indicator: indicator::inputs(
