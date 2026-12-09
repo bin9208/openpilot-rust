@@ -463,14 +463,10 @@ pub fn run(
         if let Some(prediction) = prediction {
             // NooLaneLineGuard: no block on a frame without the aux head.
             let mut noo_line_block = [false; 2];
-            // With the aux head its stop line (three sightings, dead-reckoned) times
-            // the turn desire instead of the phone recognizer's.
-            let mut noo_turn: Option<(Option<f64>, [bool; 2])> = None;
             if let Some(aux) = prediction.noo_aux.as_ref() {
                 let aux_now = process::monotonic();
                 let out = noo_aux_filter.update(aux, f64::from(sources.car.get_v_ego()), aux_now);
                 noo_line_block = out.line_block;
-                noo_turn = Some((out.stop_m, noo_aux::turn_lines(&out.line_probs)));
                 publishers.send(
                     "nooAux",
                     &noo_aux::message(
@@ -514,23 +510,24 @@ pub fn run(
                     car: sources.car,
                     navigation: sources.navigation,
                     lane: bus::nav_lane(&subscribers.state).unwrap_or(None),
-                    stop_line: match noo_turn {
-                        Some((stop_m, _)) => stop_m,
-                        None => bus::stop_line(
-                            &subscribers.state,
-                            sources
-                                .calibration
-                                .get_rpy_calib()
-                                .ok()
-                                .filter(|rpy| rpy.len() == 3)
-                                .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from)),
-                            f64::from(sources.car.get_v_ego()),
-                            process::monotonic(),
-                        ),
-                    },
+                    // 12-09 drive (00000d14): the aux head's stop line jumped 8-24 m and
+                    // held left turns past TMAP's point, and its lines held right turns
+                    // to the end; turn timing is the recognizer's line and TMAP again.
+                    stop_line: bus::stop_line(
+                        &subscribers.state,
+                        sources
+                            .calibration
+                            .get_rpy_calib()
+                            .ok()
+                            .filter(|rpy| rpy.len() == 3)
+                            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from)),
+                        f64::from(sources.car.get_v_ego()),
+                        process::monotonic(),
+                    ),
                     radar: sources.radar,
                     noo_line_block,
-                    noo_turn_lines: noo_turn.map(|(_, lines)| lines),
+                    // Off since the 12-09 drive (see stop_line above); logged in nooAux.
+                    noo_turn_lines: None,
                     lateral_active: sources.control.get_lat_active(),
                     live_lateral_delay: sources.delay.get_lateral_delay().into(),
                     indicator: indicator::inputs(
