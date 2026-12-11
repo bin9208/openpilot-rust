@@ -1,7 +1,7 @@
 use crate::{
     indicator::{
         boundary::BoundaryIndicator,
-        lane::{adjacent_lane, MANUAL_INDICATOR_MIN_SPEED},
+        lane::{manual_boundary, MANUAL_INDICATOR_MIN_SPEED},
         observer::{ModelIndicator, ObserverInput},
     },
     lever::{
@@ -136,6 +136,19 @@ pub struct DesireHelper {
     pub auto_turn_signal: u8,
     #[serde(skip)]
     pub auto_turn_signal_lane_change: bool,
+    /// carrot 1aebc9dc4: latched at a maneuver start the ATC itself began;
+    /// for its audio only, never steering or lamp admission.
+    #[serde(skip)]
+    pub atc_lane_change: bool,
+    /// carrot bd6e53745/40d6e529a: an admitted native TBT lane permission and
+    /// a fresh accepted remote tap, from the ownership journal.
+    #[serde(skip)]
+    tbt_lane_signal: bool,
+    #[serde(skip)]
+    bluetooth_lane_signal: u8,
+    /// The driver blinker this frame came from the TBT permission.
+    #[serde(skip)]
+    tbt_lane_input: bool,
     /// Tesla automatic turn signals (carrot `tesla_auto_signals`).
     #[serde(skip)]
     pub tesla: Tesla,
@@ -230,13 +243,17 @@ impl Default for DesireHelper {
             indicator_config: IndicatorConfig::default(),
             boundary_indicator: BoundaryIndicator::new(
                 None,
-                adjacent_lane,
+                manual_boundary,
                 MANUAL_INDICATOR_MIN_SPEED,
             ),
             model_indicator: ModelIndicator::default(),
             indicator_journal_time: 0.,
             auto_turn_signal: 0,
             auto_turn_signal_lane_change: false,
+            atc_lane_change: false,
+            tbt_lane_signal: false,
+            bluetooth_lane_signal: 0,
+            tbt_lane_input: false,
             tesla: Tesla::default(),
             assistant: crate::indicator::assistant::AssistantLane::default(),
         }
@@ -251,7 +268,7 @@ impl DesireHelper {
             indicator_supported: supported,
             boundary_indicator: BoundaryIndicator::new(
                 journal.filter(|_| supported),
-                adjacent_lane,
+                manual_boundary,
                 MANUAL_INDICATOR_MIN_SPEED,
             ),
             ..Self::default()
@@ -504,6 +521,10 @@ impl DesireHelper {
                 self.indicator_config = config;
             }
         }
+        let kick = self.kick_supported && self.indicator_config.kick;
+        self.tbt_lane_signal =
+            kick && self.indicator_config.auto_blinker_mode2 && indicator.tbt_lane_request;
+        self.bluetooth_lane_signal = if kick { indicator.bluetooth_lane } else { 0 };
         if self.indicator_supported {
             // Restores masks after a restart and acknowledges low-speed TBT
             // ownership. Read every frame: a lamp the comma lights itself shows
@@ -899,6 +920,32 @@ impl DesireHelper {
             }
             lamp
         };
+        // An admitted native TBT signal or an explicit remote tap is
+        // intentional input, unlike manual/model/low-speed indication: it needs
+        // the real lamp and a neutral, valid driver lever; ordinary lane, BSD,
+        // torque and FSM admission still follows (carrot bd6e53745, 40d6e529a).
+        self.tbt_lane_input = false;
+        let requested = if self.bluetooth_lane_signal != 0 {
+            self.bluetooth_lane_signal
+        } else if self.tbt_lane_signal {
+            2
+        } else {
+            0
+        };
+        if requested != 0
+            && driver_input_valid
+            && raw_lamps == requested
+            && driver == 0
+            && self.tesla.manual_direction == 0
+            && car.v_ego >= MIN_SPEED
+            && (self.bluetooth_lane_signal != 0 || !car.steering_pressed)
+            && car.blinker_lever == 0
+            && car.turn_signal_driver_valid
+            && car.turn_signal_driver_direction == 0
+        {
+            driver = requested;
+            self.tbt_lane_input = self.tbt_lane_signal && self.bluetooth_lane_signal == 0;
+        }
         let mut driver_changed = driver != self.driver_blinker_state;
         self.driver_blinker_state = driver;
         let mut driver_enabled = matches!(driver, 1 | 2) && self.config.need_torque >= 0;
@@ -1559,6 +1606,18 @@ impl DesireHelper {
         }
         // Origin is latched before injected lamps can look like driver input.
         // preLaneChange is excluded: indicate only actual lane changes.
+        // Record the initiator once: a matching route or releasing the driver's
+        // lever during a manual change must not make it an ATC announcement
+        // (carrot 1aebc9dc4).
+        if !matches!(self.lane_change_state, State::Starting | State::Finishing) {
+            self.atc_lane_change = false;
+        } else if !matches!(previous_state, State::Starting | State::Finishing) {
+            self.atc_lane_change = assistant_direction.is_none()
+                && self.tesla.app_direction == 0
+                && self.carrot_lane_change_count == 0
+                && ((atc_enabled && !driver_enabled && atc_only)
+                    || (self.tbt_lane_input && driver_enabled && physical_stalk_press == 0));
+        }
         // An ATC turn whose desire waits for the turn point keeps its lamp on
         // from the turn cue: lamps that follow the desire (CAN-FD SPAS) stayed
         // dark until 9-18 m before the junction (00000d17 segments 3-5).
