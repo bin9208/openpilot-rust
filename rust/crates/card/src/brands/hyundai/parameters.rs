@@ -81,6 +81,9 @@ pub fn parameters(input: ParamsInput<'_>) -> Result<Builder<HeapAllocator>, Erro
             detection.flags & flags::CAMERA_SCC != 0,
         )
         && input.settings.get_bool("CanfdBlinkerKick")?;
+    if kick && super::spas::stalk_address(ecan_size) == Some(super::spas::ALT_STALK) {
+        detection.ext_flags |= flags::ext::CANFD_ALT_BLINKER_STALKS;
+    }
     if detection.flags & flags::CANFD != 0
         && detection.flags & flags::CAMERA_SCC != 0
         && super::bus::size(input.fingerprints, detection.bus.cam, 0x1ea) == Some(32)

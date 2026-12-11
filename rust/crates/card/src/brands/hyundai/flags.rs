@@ -47,6 +47,9 @@ pub mod ext {
     /// The camera's ADRV_0x1EA is DLC 32: an external indicator hold can be
     /// carried in it (carrot 6af3073e3).
     pub const CANFD_INDICATOR_HOLD: u32 = 1 << 19;
+    /// carrot 9f212fae5 `CANFD_ALT_BLINKER_STALKS`: the ECAN 0x417/DLC8 lever
+    /// is used instead of 0x3C1 (bit 22, as on the dev line).
+    pub const CANFD_ALT_BLINKER_STALKS: u32 = 1 << 22;
 }
 
 pub mod safety {

@@ -51,10 +51,13 @@ impl Hyundai {
             state.config.bus.ecan,
             &state.config.candidate,
         );
-        let kick = super::kick::Kick::new(
+        let mut kick = super::kick::Kick::new(
             state.config.kick && state.config.flags & f::CANFD != 0,
             state.config.bus,
         );
+        if state.config.kick_alt_stalk {
+            kick.stalk_address = super::spas::ALT_STALK;
+        }
         Ok(Self {
             state,
             controller,
@@ -128,10 +131,40 @@ impl Hyundai {
                 && fresh("carControl")
                 && fresh("modelV2");
             self.kick.update(valid, now);
+            // carrot 5ab1b474d: the model lane phase only while the kick inputs
+            // are valid.
+            let lane = input
+                .model
+                .filter(|_| valid)
+                .and_then(|model| {
+                    use openpilot_cereal::log_capnp::{LaneChangeDirection, LaneChangeState};
+                    let meta = model.get_meta().ok()?;
+                    let phase = match meta.get_lane_change_state().ok()? {
+                        LaneChangeState::Off => "off",
+                        LaneChangeState::PreLaneChange => "preLaneChange",
+                        LaneChangeState::LaneChangeStarting => "laneChangeStarting",
+                        LaneChangeState::LaneChangeFinishing => "laneChangeFinishing",
+                    };
+                    let direction = match meta.get_lane_change_direction().ok()? {
+                        LaneChangeDirection::Left => "left",
+                        LaneChangeDirection::Right => "right",
+                        LaneChangeDirection::None => "none",
+                    };
+                    Some(super::bluetooth_tap::LaneState { phase, direction })
+                })
+                .unwrap_or(super::bluetooth_tap::LaneState::UNKNOWN);
+            let lateral_active = input.control.get_lat_active();
             match input.subscribers {
                 Some(subs) => {
-                    self.kick
-                        .request(cs, now, input.initialized, subs, &self.state.settings)?;
+                    self.kick.request(
+                        cs,
+                        now,
+                        input.initialized,
+                        subs,
+                        &self.state.settings,
+                        lane,
+                        lateral_active,
+                    )?;
                 }
                 None => self.kick.direction = 0,
             }

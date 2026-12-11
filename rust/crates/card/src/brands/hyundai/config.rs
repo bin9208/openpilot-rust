@@ -16,6 +16,8 @@ pub struct CarConfig {
     pub bus: CanBus,
     /// `HyundaiSafetyFlags.CANFD_BLINKER_KICK` on a non-passive car.
     pub kick: bool,
+    /// carrot 9f212fae5: the Kick's lever is 0x417 (Carnival), not 0x3C1.
+    pub kick_alt_stalk: bool,
 }
 
 impl CarConfig {
@@ -44,6 +46,7 @@ impl CarConfig {
                     .get_safety_configs()?
                     .iter()
                     .any(|config| config.get_safety_param() & f::safety::CANFD_BLINKER_KICK != 0),
+            kick_alt_stalk: cp.get_ext_flags() & f::ext::CANFD_ALT_BLINKER_STALKS != 0,
             bus: CanBus::with_offset(
                 offset,
                 flags & f::HDA2 != 0,
