@@ -299,16 +299,16 @@ impl Controls {
                 path_x: &model.path_x,
                 path_y: &model.path_y,
             });
-            (
-                crate::turn_gain::apply(
-                    model.desired_curvature,
-                    cs.speed,
-                    f64::from(params.integer("TurnCurvGain")?) * 0.01,
-                ) + correction
-                    + boost
-                    + pocket,
-                Some(LANELESS_SMOOTH_S),
-            )
+            let aim = crate::turn_gain::apply(
+                model.desired_curvature,
+                cs.speed,
+                f64::from(params.integer("TurnCurvGain")?) * 0.01,
+            ) + correction
+                + boost
+                + pocket;
+            // carrot 4e9f9869: extra damping on straight, slow laneless driving.
+            let tau = drive::laneless_curvature_smooth_tau(cs.speed, aim, self.desired)?;
+            (aim, Some(tau))
         };
         self.target = aim;
         let new = match filter {
