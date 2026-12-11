@@ -161,7 +161,8 @@
                 "LatSuspendAngleDeg",
                 "CustomSR",
                 "SteerRatioRate",
-                "TurnCurvGain"
+                "TurnCurvGain",
+                "TurnPlanBoost"
               ]
             },
             {
@@ -2972,6 +2973,23 @@
       "max": 200,
       "default": 100,
       "unit": 10,
+      "display_unit": "percent"
+    },
+    {
+      "group": "조향튜닝",
+      "name": "TurnPlanBoost",
+      "title": "회전 계획 따라 보강 (0)%",
+      "descr": "교차로 좌우회전에서 모델이 그린 경로(8m 앞)가 조향 요청보다 더 급하면, 요청을 그 경로 곡률의 이 비율까지 올립니다(낮추지는 않음). 0: 사용안함, 65: 권장(실주행 130회 재생에서 운전자가 거들던 회전의 끝 어긋남 2.8→1.5m, 혼자 잘 돌던 회전은 1.5→1.9m). 저속 회전 조향 보강(TurnCurvGain)과 함께 쓸 때는 그쪽을 100으로 두세요. 22km/h 이하에서 전부, 32km/h 이상 꺼짐, 레인리스에서만.",
+      "egroup": "LAT",
+      "etitle": "Turn plan boost (0)%",
+      "edescr": "In intersection turns, when the model's own path (8 m ahead) turns harder than its steering request, raises the request up to this share of the path's curvature (never lowers it). 0: off, 65: suggested. Set TurnCurvGain to 100 when using this. Full at or below 22 km/h, off from 32 km/h, laneless only.",
+      "cgroup": "转向",
+      "ctitle": "转弯按规划路径增强 (0)%",
+      "cdescr": "路口左右转时, 若模型规划路径(前方8m)比转向请求更急, 将请求提高到该路径曲率的此比例(不会降低)。0: 关闭, 65: 推荐。使用时请将低速转弯转向增强设为100。22km/h以下全部生效, 32km/h以上关闭, 仅无车道线模式。",
+      "min": 0,
+      "max": 100,
+      "default": 0,
+      "unit": 5,
       "display_unit": "percent"
     },
     {

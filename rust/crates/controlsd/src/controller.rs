@@ -301,7 +301,13 @@ impl Controls {
             });
             (
                 crate::turn_gain::apply(
-                    model.desired_curvature,
+                    crate::turn_gain::plan_boost(
+                        model.desired_curvature,
+                        cs.speed,
+                        &model.path_x,
+                        &model.path_y,
+                        f64::from(params.integer("TurnPlanBoost")?) * 0.01,
+                    ),
                     cs.speed,
                     f64::from(params.integer("TurnCurvGain")?) * 0.01,
                 ) + correction
