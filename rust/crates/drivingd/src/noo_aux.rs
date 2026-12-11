@@ -56,8 +56,11 @@ pub const TURN_NO_LINE_M: f64 = 60.;
 pub const LINE_TAU_S: f64 = 0.7;
 /// A smoothed solid or yellow this sure blocks that side, released below the second.
 pub const LINE_BLOCK: [f32; 2] = [0.6, 0.4];
-/// A lane anchor (left yellow, right edge) has to last this long.
+/// Lane evidence (left yellow, left or right white dashed) has to last this long.
 pub const LANE_ANCHOR_S: f64 = 1.;
+/// The lane estimate is dropped (unknown) this long after the last left yellow or counted
+/// lane change: an old count drifts (training PC `noo/lane_sim2.py`).
+pub const LANE_STALE_S: f64 = 60.;
 /// No anchoring while a lane change runs and this long after it (the smoothed lines lag).
 pub const LANE_ANCHOR_AFTER_CHANGE_S: f64 = 3.;
 
@@ -124,7 +127,8 @@ pub struct Output {
     /// A solid or yellow line on the left, right (NooLaneLineGuard).
     pub line_block: [bool; 2],
     /// Estimated lane from the left, 1-based, 0 unknown, its source (0 none, 1 left yellow,
-    /// 2 right edge, 3 counted lane change) and seconds since the last anchor.
+    /// 3 counted lane change, 4 moved off the first or last lane by a white dashed line;
+    /// 2, the old right edge, is no longer used) and seconds since the left yellow.
     pub lane: i8,
     pub lane_source: u8,
     pub lane_age_s: f64,
@@ -151,8 +155,8 @@ pub struct Filter {
     turn_at: f64,
     line_probs: Option<[f32; 7]>,
     line_block: [bool; 2],
-    /// Since when the left yellow / right edge anchor has held.
-    anchor_since: [Option<f64>; 2],
+    /// Since when the left yellow / left white dashed / right white dashed has held.
+    anchor_since: [Option<f64>; 3],
     lane: i8,
     lane_source: u8,
     lane_at: f64,
@@ -197,7 +201,7 @@ impl Filter {
                 }
                 self.changing = 0;
                 self.changed_at = self.last_now;
-                self.anchor_since = [None; 2];
+                self.anchor_since = [None; 3];
             }
             0 => self.changing = 0,
             _ => {}
@@ -232,11 +236,19 @@ impl Filter {
                 self.line_block[side] = false;
             }
         }
-        // Lane anchors: a yellow line on the left is lane 1; a solid white right edge
-        // (no yellow) with TMAP's count known is the last lane.
+        // Lane evidence on Korean roads: a yellow line on the left is lane 1; a white
+        // dashed line on the left is not lane 1, on the right not the last lane.  A solid
+        // white right line is not the road edge (lane-change restriction lines between
+        // lanes, underpass walls, a wet dashed line read as solid): as the last-lane
+        // anchor it agreed with TMAP 7 % of the time.  With these rules and LANE_STALE_S,
+        // over 70 k frames of two drives, TMAP agreement went 44 -> 60 % and within one
+        // lane 69 -> 98 %, with an estimate 66 % of the time (training PC
+        // `closedloop/README.md`, lane number section).
+        let count = self.map_lanes[0];
         let anchors = [
             lines[0] == LINE_YELLOW,
-            lines[1] == LINE_SOLID && p[3] < 0.3 && p[5] < 0.4 && self.map_lanes[0] >= 2,
+            lines[0] == LINE_DASHED,
+            lines[1] == LINE_DASHED,
         ];
         let settling = self.changing != 0
             || self
@@ -248,11 +260,32 @@ impl Filter {
                 continue;
             }
             let since = *self.anchor_since[i].get_or_insert(now);
-            if now - since >= LANE_ANCHOR_S {
-                self.lane = if i == 0 { 1 } else { self.map_lanes[0] };
-                self.lane_source = i as u8 + 1;
-                self.lane_at = now;
+            if now - since < LANE_ANCHOR_S {
+                continue;
             }
+            match i {
+                0 => {
+                    self.lane = 1;
+                    self.lane_source = 1;
+                    self.lane_at = now;
+                }
+                1 if self.lane == 1 => {
+                    self.lane = 2;
+                    self.lane_source = 4;
+                }
+                2 if count >= 2 && self.lane >= count => {
+                    self.lane = count - 1;
+                    self.lane_source = 4;
+                }
+                _ => {}
+            }
+        }
+        let fresh = self
+            .changed_at
+            .map_or(self.lane_at, |t| t.max(self.lane_at));
+        if self.lane > 0 && now - fresh > LANE_STALE_S {
+            self.lane = 0;
+            self.lane_source = 0;
         }
         if self.map_lanes[0] > 0 && self.lane > self.map_lanes[0] {
             self.lane = self.map_lanes[0];
@@ -306,7 +339,7 @@ impl Filter {
             self.arrow_at = None;
             self.line_probs = None;
             self.line_block = [false; 2];
-            self.anchor_since = [None; 2];
+            self.anchor_since = [None; 3];
         }
         let step = v * dt.clamp(0., 0.2);
         if let Some(d) = self.stop_m.as_mut() {
@@ -722,10 +755,31 @@ mod tests {
         f.lane_change(0, 0);
         let (out, t) = hold(&mut f, &lines(&[1, 3]), 1, t);
         assert_eq!((out.lane, out.lane_changes), (2, 1));
-        // Right edge (solid white, no dashed) with TMAP's 3 lanes: lane 3.
-        let (out, _) = hold(&mut f, &lines(&[1, 2]), 60, t);
-        assert_eq!((out.lane, out.lane_source), (3, 2));
-        // Without TMAP's count the right edge says nothing.
+        // A solid white right line is not the road edge: still lane 2.
+        let (out, t) = hold(&mut f, &lines(&[1, 2]), 60, t);
+        assert_eq!((out.lane, out.lane_source), (2, 3));
+        // Two more changes to the right count to 3 (the last of TMAP's 3) ...
+        for _ in 0..2 {
+            f.lane_change(2, 2);
+            f.lane_change(3, 2);
+            f.lane_change(0, 0);
+        }
+        let (out, t) = hold(&mut f, &lines(&[1, 2]), 70, t);
+        assert_eq!(out.lane, 3);
+        // ... but a white dashed line on the right says it is not the last lane.
+        let (out, t) = hold(&mut f, &lines(&[1, 3]), 30, t);
+        assert_eq!((out.lane, out.lane_source), (2, 4));
+        // Without new evidence the estimate goes unknown after LANE_STALE_S.
+        let (out, _) = hold(&mut f, &lines(&[]), (LANE_STALE_S * 20.) as usize, t);
+        assert_eq!((out.lane, out.lane_source), (0, 0));
+        // Lane 1 by the yellow line, then a white dashed line on the left: lane 2.
+        let mut f = Filter::default();
+        f.set_map_lanes(3, 0);
+        let (out, t) = hold(&mut f, &lines(&[4, 3]), 30, 0.);
+        assert_eq!(out.lane, 1);
+        let (out, _) = hold(&mut f, &lines(&[1, 3]), 60, t);
+        assert_eq!((out.lane, out.lane_source), (2, 4));
+        // Without TMAP's count a solid right line says nothing.
         let mut f = Filter::default();
         let (out, _) = hold(&mut f, &lines(&[1, 2]), 60, 0.);
         assert_eq!(out.lane, 0);
