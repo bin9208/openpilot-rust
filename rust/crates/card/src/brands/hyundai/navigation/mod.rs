@@ -36,8 +36,11 @@ pub struct Input<'a> {
     pub position: Option<&'a Values>,
     pub segment: Option<&'a Values>,
     pub profile: Option<&'a Values>,
+    /// GV80 legacy head unit PROLONG profile on 0x4B8 (carrot a76e989f).
+    pub profile_4b8: Option<&'a Values>,
     pub status: Option<&'a Values>,
     pub profile_timestamp: u64,
+    pub profile_4b8_timestamp: u64,
     pub position_timestamp: u64,
     pub segment_timestamp: u64,
     pub hda_timestamp: u64,
@@ -66,6 +69,7 @@ pub struct Navigation {
     pub events: Vec<Event>,
     pub segment_timestamp: u64,
     pub profile_timestamp: u64,
+    pub profile_4b8_timestamp: u64,
     pub available: bool,
     pub route_reset_timestamp: u64,
     pub route_state: u8,
@@ -111,6 +115,7 @@ impl Navigation {
             events: Vec::with_capacity(32),
             segment_timestamp: 0,
             profile_timestamp: 0,
+            profile_4b8_timestamp: 0,
             available: false,
             route_reset_timestamp: 0,
             route_state: 0,
@@ -223,8 +228,10 @@ mod ev4_tests {
             position: None,
             segment,
             profile: None,
+            profile_4b8: None,
             status: None,
             profile_timestamp: 0,
+            profile_4b8_timestamp: 0,
             position_timestamp: 0,
             segment_timestamp: segment_ts,
             hda_timestamp: hda_ts,
@@ -271,6 +278,41 @@ mod ev4_tests {
                 .update_route(&input(Some(&padding), 200, 0))
                 .expect("padding");
             assert_eq!(navigation.segment_timestamp, expected, "ev4 {ev4}");
+        }
+    }
+
+    fn camera_profile(offset: f64) -> Values {
+        // PROLONG type 16, value (speed code 13 → 60 km/h) << 4 | kind 1, offset ahead.
+        [
+            ("PROLONG_VALUE", f64::from((13u32 << 4) | 1)),
+            ("PROLONG_OFFSET", offset),
+            ("PROLONG_PATH_INDEX", 0.),
+            ("PROLONG_PROFILE_TYPE", 16.),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect()
+    }
+
+    #[test]
+    fn legacy_4b8_profile_feeds_the_same_events_as_4be() {
+        // carrot a76e989f: GV80 sends PROLONG on 0x4B8; PV5/EV4 ignore it.
+        let profile = camera_profile(400.);
+        for (wrapped, ev4, expected) in [(false, false, 1), (false, true, 0), (true, false, 0)] {
+            let mut navigation = Navigation::with(wrapped, ev4, 3., 1, false);
+            let mut gv80 = input(None, 0, 0);
+            gv80.profile_4b8 = Some(&profile);
+            gv80.profile_4b8_timestamp = 500;
+            let mut output = Output::default();
+            navigation
+                .update_events(&gv80, &mut output, false)
+                .expect("update");
+            assert_eq!(
+                navigation.events.len(),
+                expected,
+                "wrapped {wrapped} ev4 {ev4}"
+            );
+            assert!(output.available || wrapped || ev4);
         }
     }
 }

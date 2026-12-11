@@ -13,8 +13,10 @@ pub struct NavigationData {
     position: Option<Values>,
     segment: Option<Values>,
     profile: Option<Values>,
+    profile_4b8: Option<Values>,
     status: Option<Values>,
     profile_timestamp: u64,
+    profile_4b8_timestamp: u64,
     position_timestamp: u64,
     segment_timestamp: u64,
     hda_timestamp: u64,
@@ -34,8 +36,10 @@ impl NavigationData {
             position: self.position.as_ref(),
             segment: self.segment.as_ref(),
             profile: self.profile.as_ref(),
+            profile_4b8: self.profile_4b8.as_ref(),
             status: self.status.as_ref(),
             profile_timestamp: self.profile_timestamp,
+            profile_4b8_timestamp: self.profile_4b8_timestamp,
             position_timestamp: self.position_timestamp,
             segment_timestamp: self.segment_timestamp,
             hda_timestamp: self.hda_timestamp,
@@ -56,6 +60,7 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
         position: state.inputs.captured("navi_position_4b4")?,
         segment: state.inputs.captured("navi_segment_4b9")?,
         profile: state.inputs.captured("navi_profile_4be")?,
+        profile_4b8: state.inputs.captured("navi_profile_4b8")?,
         status: state.inputs.captured("navi_status_380")?,
         profile_timestamp: timestamp(
             state,
@@ -67,6 +72,12 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             },
             None,
         ),
+        // Legacy head units only (carrot a76e989f): PV5/EV4 carry the profile on 0x093.
+        profile_4b8_timestamp: if state.navigation.wrapped || state.navigation.ev4 {
+            0
+        } else {
+            timestamp(state, Channel::Pt, "NEW_MSG_4B8", None)
+        },
         position_timestamp: timestamp(state, Channel::Pt, "NEW_MSG_4B4", None),
         segment_timestamp: timestamp(
             state,

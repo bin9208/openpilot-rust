@@ -157,6 +157,13 @@ impl Monitor {
                     ] {
                         inputs.capture((Channel::Pt, name, key), false, now)?;
                     }
+                    if !ev4 {
+                        inputs.capture(
+                            (Channel::Pt, "NEW_MSG_4B8", "navi_profile_4b8"),
+                            false,
+                            now,
+                        )?;
+                    }
                 }
                 inputs.capture(
                     (Channel::Pt, "STEER_TOUCH_2AF", "steer_touch_2af"),
