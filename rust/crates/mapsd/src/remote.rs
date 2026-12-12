@@ -129,7 +129,9 @@ impl HttpRange {
             .map_err(|_| Error::Remote("map archive unavailable".into()))?;
         let status = response.status().as_u16();
         if status != 206 {
-            return Err(Error::Remote(format!("map archive range answered {status}")));
+            return Err(Error::Remote(format!(
+                "map archive range answered {status}"
+            )));
         }
         let total = response
             .headers()
@@ -182,10 +184,7 @@ pub struct Archive {
 
 impl Archive {
     pub fn new(url: String) -> Self {
-        Self {
-            url,
-            archive: None,
-        }
+        Self { url, archive: None }
     }
     fn open(&mut self) -> Result<&mut PmTiles<HttpRange>, Error> {
         if self.archive.is_none() {

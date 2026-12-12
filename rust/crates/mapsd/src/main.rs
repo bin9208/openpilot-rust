@@ -16,7 +16,7 @@ use openpilot_mapsd::{
     preview,
     remote::{Archive, Mapbox},
     renderer::{MapRenderer, Position},
-    route::{car_pose, RouteSelection, RouteTracker},
+    route::{car_pose, RouteSelection, RouteTracker, MAX_ROUTE_POINTS},
     tiles::{HybridTiles, Remote},
     Error,
 };
@@ -348,7 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = TileConfig::read(&params);
     let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
     let mut tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
-    let mut route: Vec<[f64; 2]> = Vec::new();
+    let mut coordinates = Vec::new();
     let mut route_id = 0u64;
     let mut selection = RouteSelection::default();
     let mut status = Status::default();
@@ -389,26 +389,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(event::Which::NavRoute(Ok(r))) =
                     topic.event().ok().and_then(|e| e.which().ok())
                 {
-                    let coordinates: Vec<[f64; 2]> = if topic.valid {
-                        r.get_coordinates()
-                            .map(|c| {
-                                c.iter()
-                                    .map(|p| {
-                                        [f64::from(p.get_longitude()), f64::from(p.get_latitude())]
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    coordinates.clear();
+                    if topic.valid {
+                        if let Ok(points) = r.get_coordinates() {
+                            // Keep one extra point to distinguish oversize from exactly full.
+                            let points = points.iter().take(MAX_ROUTE_POINTS + 1);
+                            coordinates.extend(points.map(|p| {
+                                [f64::from(p.get_longitude()), f64::from(p.get_latitude())]
+                            }));
+                        }
+                    }
                     if let Some((id, selected)) =
                         selection.update(r.get_carrot_route_id(), &coordinates)
                     {
                         route_id = id;
-                        route = selected;
                         route_generation += 1;
-                        tracker = RouteTracker::new(route.clone());
+                        tracker = RouteTracker::new(selected);
                         next_render = 0.;
                     }
                 }
@@ -433,7 +429,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // model's map.
         if panel_style.is_some() {
             if panel_route != Some(route_generation) {
-                match display::write_route(Path::new(display::ROUTE_PATH), &route) {
+                let route = tracker.as_ref().map_or(&[][..], RouteTracker::route);
+                match display::write_route(Path::new(display::ROUTE_PATH), route) {
                     Ok(()) => panel_route = Some(route_generation),
                     Err(error) => eprintln!("mapsd: write panel route: {error}"),
                 }
@@ -469,10 +466,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if ready && now >= retry_at {
             let fix = fix.expect("ready");
             let advance = fix.speed * (now - fix.time).max(0.);
-            match tracker
-                .as_mut()
-                .and_then(|t| t.update_pose(fix.longitude, fix.latitude, advance, 50.))
-            {
+            let tracker = tracker.as_mut().expect("ready");
+            match tracker.update_pose(fix.longitude, fix.latitude, advance, 50.) {
                 Some(pose) => {
                     let (lon, lat, bearing) = if car_heading {
                         car_pose(
@@ -486,13 +481,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         pose
                     };
-                    let aligned = route_align
-                        .then(|| {
-                            tracker
-                                .as_ref()
-                                .map(|t| t.aligned_window(t.center(), bearing))
-                        })
-                        .flatten();
+                    let aligned =
+                        route_align.then(|| tracker.aligned_window(tracker.center(), bearing));
                     match renderer.render(
                         &mut tiles,
                         Position {
@@ -500,7 +490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             longitude: lon,
                             bearing,
                         },
-                        Some(aligned.as_deref().unwrap_or(&route)),
+                        Some(aligned.as_deref().unwrap_or_else(|| tracker.route())),
                     ) {
                         Ok(result) if result.valid() => {
                             map.valid = true;
