@@ -23,7 +23,20 @@ Output conversion so the Rust parser stays unchanged:
   desired_curvature  kept: drivingd steers with it, as 2024 controlsd did
 lead (2-hypothesis MHP, 102) is already read by parse.rs.
 
+A 2025 split model (commaai a6cf39c07 "Down To Ride", sunnypilot "DTR6";
+--kind split2025, VISION.onnx POLICY.onnx) keeps a 20 Hz history too but feeds
+the policy every fourth entry (TEMPORAL_SKIP 4, 25 entries) and the vision
+frames t-4 and t; the same contract then holds
+  state_img_q [2,4,6,128,256] uint8   frames t-4..t-1
+  state_desire_q [99,8] float32        desire pulses t-99..t-1
+  state_feat_q [99,512] float32        hidden states t-99..t-1
+prev_desired_curv is fed zeros (2025 modeld.py multiplied it by 0) and
+lateral_control_params = [v_ego, action_t - DRIVINGD_ACTION_OFFSET] (2025:
+lateral delay + LAT_SMOOTH_SECONDS). 2025 modeld steered from the plan, so the
+desired_curvature head is left out and drivingd steers from the plan.
+
 Usage: wrap_legacy_supercombo.py SUPERCOMBO.onnx OUT.onnx --name NAME
+       wrap_legacy_supercombo.py --kind split2025 VISION.onnx POLICY.onnx OUT.onnx --name NAME
 """
 from __future__ import annotations
 
@@ -37,6 +50,9 @@ from onnx import TensorProto, helper, numpy_helper
 
 PLAN_MHP = 5
 MISSING_LOGIT = -20.0
+# drivingd's lateral action time is lateral delay (+ LatSmoothSec) + 0.05 + 0.025.
+DRIVINGD_ACTION_OFFSET = 0.075
+TEMPORAL_SKIP = 4
 # Only these output heads are carried over (sim_pose is not read by drivingd
 # but kept so the layout stays recognisable next to the 2024 one).
 HEADS = ("lane_lines", "lane_lines_prob", "road_edges", "lead", "lead_prob", "desire_state", "desire_pred", "pose",
@@ -221,13 +237,164 @@ def wrap(model: onnx.ModelProto, name: str) -> onnx.ModelProto:
     return wrapped
 
 
+class Builder:
+    """Wrapper nodes and constants. New nodes go to `nodes`, which wrap_split
+    points at the list placed before, between or after the wrapped graphs."""
+
+    def __init__(self) -> None:
+        self.init: list[onnx.TensorProto] = []
+        self.count = 0
+        self.nodes: list[onnx.NodeProto] = []
+
+    def const(self, value, dtype=np.int64) -> str:
+        name = f"c{len(self.init)}"
+        self.init.append(numpy_helper.from_array(np.asarray(value, dtype), name))
+        return name
+
+    def node(self, op: str, inputs: list[str], out: str | None = None, **attrs) -> str:
+        if out is None:
+            out = f"n{self.count}_{op.lower()}"
+        self.count += 1
+        self.nodes.append(helper.make_node(op, inputs, [out], name=f"w{self.count}_{op.lower()}", **attrs))
+        return out
+
+    def take(self, source: str, start: int, stop: int, axis: int, step: int = 1) -> str:
+        args = [source, self.const([start]), self.const([stop]), self.const([axis])]
+        if step != 1:
+            args.append(self.const([step]))
+        return self.node("Slice", args)
+
+
+def output_slices(model: onnx.ModelProto) -> dict[str, tuple[int, int]]:
+    total = dims(model.graph.output[0])[1]
+    raw = pickle.loads(codecs.decode(metadata(model)["output_slices"].encode(), "base64"))
+    return {key: value.indices(total)[:2] for key, value in raw.items()}
+
+
+SPLIT_HEADS = ("lane_lines", "lane_lines_prob", "road_edges", "lead", "lead_prob", "meta", "desire_pred", "pose",
+               "wide_from_device_euler", "road_transform", "hidden_state")
+
+
+def wrap_split(vision: onnx.ModelProto, policy: onnx.ModelProto, name: str) -> onnx.ModelProto:
+    """2025 split vision/policy model (Down To Ride) -> recurrent contract."""
+    v_shapes = {value.name: dims(value) for value in vision.graph.input}
+    p_shapes = {value.name: dims(value) for value in policy.graph.input}
+    steps = p_shapes["desire"][1]
+    feature = p_shapes["features_buffer"][2]
+    full = TEMPORAL_SKIP * steps  # 20 Hz history, 100
+    if v_shapes != {"img": [1, 12, 128, 256], "big_img": [1, 12, 128, 256]} or p_shapes != {
+            "desire": [1, steps, 8], "traffic_convention": [1, 2], "lateral_control_params": [1, 2],
+            "prev_desired_curv": [1, steps, 1], "features_buffer": [1, steps, feature]}:
+        raise ValueError(f"not a 2025 split contract: {v_shapes} {p_shapes}")
+    v_slices, p_slices = output_slices(vision), output_slices(policy)
+    plan_start, plan_stop = p_slices["plan"]
+    plan_width = (plan_stop - plan_start) // PLAN_MHP
+    if plan_width * PLAN_MHP != plan_stop - plan_start or v_slices["meta"][1] - v_slices["meta"][0] != 55:
+        raise ValueError("unexpected 2025 plan/meta layout")
+    hidden_start, hidden_stop = v_slices["hidden_state"]
+    if hidden_stop - hidden_start != feature:
+        raise ValueError("unexpected hidden state width")
+    checkpoint = f"{name}:{metadata(vision)['model_checkpoint']}+{metadata(policy)['model_checkpoint']}"
+
+    vision = onnx.compose.add_prefix(vision, "vision/")
+    policy = onnx.compose.add_prefix(policy, "policy/")
+    folded = fold_constants(vision) + fold_constants(policy)
+    fp16, f32, u8 = TensorProto.FLOAT16, TensorProto.FLOAT, TensorProto.UINT8
+    b = Builder()
+    before, middle, after = b.nodes, [], []
+
+    # Vision: frames t-4 and t (DrivingModelFrame with temporal_skip 4), uint8.
+    for camera, target in ((0, "vision/img"), (1, "vision/big_img")):
+        oldest = b.node("Gather", [b.node("Gather", ["state_img_q", b.const(camera)], axis=0), b.const(0)], axis=0)
+        pair = b.node("Concat", [oldest, b.node("Gather", ["new_img", b.const(camera)], axis=0)], axis=0)
+        b.node("Reshape", [pair, b.const([1, 12, 128, 256])], out=target)
+    b.node("Concat", [b.take("state_img_q", 1, TEMPORAL_SKIP, 1),
+                      b.node("Unsqueeze", ["new_img", b.const([1])])], out="next_state_img_q", axis=1)
+
+    # Policy inputs from the 20 Hz history (modeld.py a6cf39c07 run()).
+    b.nodes = middle
+    desire_full = b.node("Concat", ["state_desire_q", b.node("Reshape", ["desire", b.const([1, 8])])], axis=0)
+    grouped = b.node("Reshape", [desire_full, b.const([steps, TEMPORAL_SKIP, 8])])
+    desire = b.node("ReduceMax", [grouped], axes=[1], keepdims=0)
+    b.node("Cast", [b.node("Reshape", [desire, b.const([1, steps, 8])])], out="policy/desire", to=fp16)
+    b.node("Identity", [b.take(desire_full, 1, full, 0)], out="next_state_desire_q")
+    hidden = b.node("Cast", [b.take("vision/outputs", hidden_start, hidden_stop, 1)], to=f32)
+    feat_full = b.node("Concat", ["state_feat_q", hidden], axis=0)
+    sampled = b.take(feat_full, TEMPORAL_SKIP - 1, full, 0, TEMPORAL_SKIP)
+    b.node("Cast", [b.node("Reshape", [sampled, b.const([1, steps, feature])])], out="policy/features_buffer", to=fp16)
+    b.node("Identity", [b.take(feat_full, 1, full, 0)], out="next_state_feat_q")
+    b.node("Identity", [b.const(np.zeros((1, steps, 1)), np.float16)], out="policy/prev_desired_curv")
+    b.node("Cast", ["traffic_convention"], out="policy/traffic_convention", to=fp16)
+    delay = b.node("Sub", [b.take("action_t", 0, 1, 1), b.const([[DRIVINGD_ACTION_OFFSET]], np.float32)])
+    b.node("Cast", [b.node("Concat", ["v_ego", delay], axis=1)], out="policy/lateral_control_params", to=fp16)
+
+    # Outputs in the current layout; plan: most likely of five hypotheses.
+    b.nodes = after
+    hypotheses = b.node("Reshape", [b.take("policy/outputs", plan_start, plan_stop, 1),
+                                    b.const([PLAN_MHP, plan_width])])
+    weights = b.node("Reshape", [b.take(hypotheses, plan_width - 1, plan_width, 1), b.const([PLAN_MHP])])
+    best = b.node("ArgMax", [weights], axis=0, keepdims=1)
+    heads = {"plan": b.take(b.node("Gather", [hypotheses, best], axis=0), 0, plan_width - 1, 1),
+             "desire_state": b.take("policy/outputs", *p_slices["desire_state"], 1)}
+    for key in SPLIT_HEADS:
+        heads[key] = b.take("vision/outputs", *v_slices[key], 1)
+    order = ["plan", "lane_lines", "lane_lines_prob", "road_edges", "lead", "lead_prob", "desire_state", "meta",
+             "desire_pred", "pose", "wide_from_device_euler", "road_transform", "hidden_state"]
+    widths = {"plan": plan_width - 1, "desire_state": 8,
+              **{key: v_slices[key][1] - v_slices[key][0] for key in SPLIT_HEADS}}
+    slices, position = {}, 0
+    for key in order:
+        slices[key] = slice(position, position + widths[key])
+        position += widths[key]
+    b.node("Concat", [heads[key] for key in order], out="outputs", axis=1)
+
+    inputs = [
+        helper.make_tensor_value_info("new_img", u8, [2, 6, 128, 256]),
+        helper.make_tensor_value_info("desire", f32, [8]),
+        helper.make_tensor_value_info("traffic_convention", f32, [1, 2]),
+        helper.make_tensor_value_info("action_t", f32, [1, 2]),
+        helper.make_tensor_value_info("v_ego", f32, [1, 1]),
+        helper.make_tensor_value_info("state_img_q", u8, [2, TEMPORAL_SKIP, 6, 128, 256]),
+        helper.make_tensor_value_info("state_desire_q", f32, [full - 1, 8]),
+        helper.make_tensor_value_info("state_feat_q", f32, [full - 1, feature]),
+    ]
+    outputs = [
+        helper.make_tensor_value_info("outputs", fp16, [1, position]),
+        helper.make_tensor_value_info("next_state_img_q", u8, [2, TEMPORAL_SKIP, 6, 128, 256]),
+        helper.make_tensor_value_info("next_state_desire_q", f32, [full - 1, 8]),
+        helper.make_tensor_value_info("next_state_feat_q", f32, [full - 1, feature]),
+    ]
+    graph = helper.make_graph(before + list(vision.graph.node) + middle + list(policy.graph.node) + after, name,
+                              inputs, outputs,
+                              initializer=b.init + list(vision.graph.initializer) + list(policy.graph.initializer))
+    wrapped = helper.make_model(graph, producer_name="carrot-split2025-wrapper", opset_imports=list(policy.opset_import))
+    wrapped.ir_version = policy.ir_version
+    helper.set_model_props(wrapped, {
+        "model_checkpoint": checkpoint,
+        "output_slices": codecs.encode(pickle.dumps(slices), "base64").decode(),
+    })
+    onnx.checker.check_model(wrapped)
+    print(f"wrapped {name}: outputs {position}, history {full} @20 Hz -> {steps}, {folded} constants folded, "
+          f"checkpoint {checkpoint}")
+    return wrapped
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("model")
+    parser.add_argument("--kind", choices=("supercombo2024", "split2025"), default="supercombo2024")
+    parser.add_argument("models", nargs="+", help="SUPERCOMBO.onnx, or VISION.onnx POLICY.onnx")
     parser.add_argument("output")
     parser.add_argument("--name", required=True)
     args = parser.parse_args()
-    onnx.save(wrap(onnx.load(args.model), args.name), args.output)
+    if args.kind == "split2025":
+        if len(args.models) != 2:
+            parser.error("split2025 takes VISION.onnx POLICY.onnx")
+        wrapped = wrap_split(onnx.load(args.models[0]), onnx.load(args.models[1]), args.name)
+    else:
+        if len(args.models) != 1:
+            parser.error("supercombo2024 takes one SUPERCOMBO.onnx")
+        wrapped = wrap(onnx.load(args.models[0]), args.name)
+    onnx.save(wrapped, args.output)
 
 
 if __name__ == "__main__":

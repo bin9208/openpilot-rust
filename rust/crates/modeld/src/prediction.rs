@@ -197,6 +197,37 @@ mod cheddar_tests {
         assert_eq!(prediction.leads.mean[0], 7.0);
     }
 
+    /// DTR6 wrapped by wrap_legacy_supercombo.py --kind split2025 (outputs
+    /// [1, 2532]): no desired_curvature head, so the plan steers.
+    #[test]
+    fn dtr6_layout_parses_without_a_curvature_head() {
+        let slices: BTreeMap<String, [usize; 2]> = [
+            ("plan", [0, 990]),
+            ("lane_lines", [990, 1518]),
+            ("lane_lines_prob", [1518, 1526]),
+            ("road_edges", [1526, 1790]),
+            ("lead", [1790, 1892]),
+            ("lead_prob", [1892, 1895]),
+            ("desire_state", [1895, 1903]),
+            ("meta", [1903, 1958]),
+            ("desire_pred", [1958, 1990]),
+            ("pose", [1990, 2002]),
+            ("wide_from_device_euler", [2002, 2008]),
+            ("road_transform", [2008, 2020]),
+            ("hidden_state", [2020, 2532]),
+        ]
+        .into_iter()
+        .map(|(name, range)| (name.to_owned(), range))
+        .collect();
+        let mut values = vec![0.0_f32; 2532];
+        values[15] = 4.0; // plan row 1, x position
+        let raw = RawOutputs::new(&values, &slices).unwrap();
+        let prediction = DrivingPrediction::parse(&raw).unwrap();
+        assert_eq!(prediction.direct_action, None);
+        assert_eq!(prediction.direct_curvature, None);
+        assert_eq!(prediction.plan[1][0], 4.0);
+    }
+
     #[test]
     fn a_single_action_value_is_rejected() {
         assert!(direct_action(&[1.0]).is_err());
