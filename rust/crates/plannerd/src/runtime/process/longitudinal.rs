@@ -74,7 +74,7 @@ impl Planner {
             live_mask,
         )?;
         let decoded = Decoded::read(views)?;
-        let input = decoded.longitudinal(views, &stopping)?;
+        let input = decoded.longitudinal(views, &stopping, radar_valid)?;
         let mut signals = super::super::signals::Source::new(
             &mut self.signals,
             views,
@@ -102,7 +102,9 @@ impl Planner {
             &self.carrot,
             Metadata {
                 now_ns: clock.message_time()?,
-                valid: state.all_checks(&["carState", "controlsState", "selfdriveState"])?,
+                valid: model_topic.valid
+                    && model_topic.alive
+                    && state.all_checks(&["carState", "controlsState", "selfdriveState"])?,
                 model_ns: model_topic.log_mono_time,
                 radar_ns: radar_topic.log_mono_time,
                 live_ns: if live.seen { live.log_mono_time } else { 0 },

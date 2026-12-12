@@ -44,6 +44,15 @@ fn valid_stamp(stamp: u64, now: u64) -> bool {
     stamp != 0 && stamp <= now
 }
 
+// Match the subscriber's ten-period liveness window at the producer as well.
+// Backlogged messages can otherwise look new for ten more periods on receipt.
+fn current_stamp(stamp: u64, now: u64, frequency: f64) -> bool {
+    valid_stamp(stamp, now)
+        && frequency.is_finite()
+        && frequency > 0.
+        && Duration::from_nanos(now - stamp).as_secs_f64() < 10. / frequency
+}
+
 const LIVE_MAX_AGE: Duration = Duration::from_millis(100);
 
 fn live_stamp_recent(stamp: u64, now: u64) -> bool {
@@ -70,18 +79,32 @@ impl Planner {
         let now_ns = (now * 1e9).round() as u64;
         let radar_valid = radar_topic.valid
             && radar_topic.alive
-            && valid_stamp(radar_topic.log_mono_time, now_ns)
+            && current_stamp(
+                radar_topic.log_mono_time,
+                now_ns,
+                radar_topic.service.frequency,
+            )
             && radar_decode::healthy(radar_state.get_radar_errors()?);
         if radar_topic.updated {
             self.fast
                 .observe(&radar, radar_topic.log_mono_time, radar_valid);
         }
+        let model_topic = state.topic("modelV2")?;
+        let model_ready = model_topic.seen
+            && current_stamp(
+                model_topic.log_mono_time,
+                now_ns,
+                model_topic.service.frequency,
+            );
         let live = state.topic("liveTracks")?;
         // A delayed frame can have a recent receive time and an old source stamp.
         let recent = live.fresh(now, LIVE_MAX_AGE.as_secs_f64())
             && live_stamp_recent(live.log_mono_time, now_ns);
         let experimental = views.selfdrive()?.get_experimental_mode();
         let use_live = self.live_tracks
+            && model_ready
+            && model_topic.valid
+            && model_topic.alive
             && !experimental
             && self.carrot.mode == PlannerMode::Acc
             && recent
@@ -89,8 +112,6 @@ impl Planner {
             && self.fast.lead_one_ready(&radar)
             && crate::fast_radar::selection_fresh(radar_topic.log_mono_time, live.log_mono_time)
             && radar_decode::healthy(views.tracks()?.get_errors()?);
-        let model_topic = state.topic("modelV2")?;
-        let model_ready = model_topic.seen && valid_stamp(model_topic.log_mono_time, now_ns);
         let topic = if use_live { live } else { model_topic };
         let trigger = if use_live {
             PlanningTrigger::LiveTracks
@@ -140,6 +161,16 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_radar_cannot_extend_the_lifetime_of_an_old_model() {
+        let stamp = 1_000_000_000;
+        assert!(current_stamp(stamp, stamp + 499_999_999, 20.));
+        assert!(!current_stamp(stamp, stamp + 500_000_000, 20.));
+        assert!(!current_stamp(stamp, stamp - 1, 20.));
+        assert!(!current_stamp(0, stamp, 20.));
+        assert!(!current_stamp(stamp, stamp, 0.));
+    }
 
     #[test]
     fn queued_live_tracks_do_not_gain_a_new_lifetime_on_delivery() {
