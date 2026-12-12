@@ -39,12 +39,17 @@ impl CarrotPlanner {
         self.signal_policy(input, suspended);
         self.signal_lead_present = input.radar.lead_one.status;
         self.parameters_update(parameters)?;
-        self.detector.update(&TrafficSample {
-            valid: input.mode_checks,
-            dt: 0.05,
-            ego_speed: input.car.v_ego,
-            lead: input.radar.lead_one,
-        });
+        self.observe_model(input.model_ns);
+        // A live radar refresh reuses the camera's 50 ms step. It can
+        // invalidate evidence immediately, but cannot add another step.
+        if self.model_updated || !input.mode_checks {
+            self.detector.update(&TrafficSample {
+                valid: input.mode_checks,
+                dt: 0.05,
+                ego_speed: input.car.v_ego,
+                lead: input.radar.lead_one,
+            });
+        }
         if self.config.automatic_mode > 0 && !self.disable_auto {
             self.driving_mode = self.detector.mode(self.config.automatic_mode);
         }
@@ -53,7 +58,6 @@ impl CarrotPlanner {
             &self.config.response_overrides,
             input.personality,
         ));
-        self.observe_model(input.model_ns);
         self.update_desire(input)?;
         self.events.clear();
         self.soft_hold_active = input.car.soft_hold_active;
@@ -90,13 +94,41 @@ impl CarrotPlanner {
             cruise *= input.car.v_clu_ratio;
         }
         self.fake_cruise_distance = 0.;
+        let previous_traffic = self.traffic_state;
+        // carrot 00d9cae3b red-light slow-roll hold: while a red stop rolls
+        // to the line below 3 m/s, a green/off frame does not end it (the
+        // model planned "go" 2 m before a red line and the car accelerated
+        // 1.4 -> 10 km/h). Once stopped, a green starts the car as before.
+        let approaching = self.x_state == XState::E2eStop;
+        let slow_roll = approaching && input.car.v_ego < 3.;
+        let start_candidate = if self.signal_detection_suspended {
+            self.traffic_state = TrafficState::Off;
+            self.stop_sign_count = 0;
+            self.start_sign_count = 0;
+            false
+        } else {
+            self.check_stopping(input, cruise, resumed)?
+        };
+        let detect = self.driving_mode != DrivingMode::High && self.config.traffic_light_mode != 0;
+        if !detect {
+            self.traffic_state = TrafficState::Off;
+        }
+        // A start candidate reports Off before Green. Keep the existing
+        // MPC target until the state machine accepts release.
+        let pending_start = approaching
+            && detect
+            && self.stop_distance < 300.
+            && start_candidate
+            && self.start_sign_count < super::traffic::GREEN_RELEASE_FRAMES;
+        let stop_hold = slow_roll || pending_start;
         let position = *input
             .model
             .position
             .x
             .get(31)
             .ok_or(Error::Contract("missing traffic stop horizon"))?;
-        if self.model_updated {
+        // A go horizon must not move the filtered line away if red returns.
+        if self.model_updated && !pending_start {
             self.stop_filter.push(position);
             self.stop_filter2.push(self.stop_filter.median()?);
             self.x_stop = self.stop_filter2.mean()?;
@@ -104,28 +136,12 @@ impl CarrotPlanner {
         let stop_raw = self.x_stop;
         let stop_rl = match self.stop_x_rate_limited {
             None => stop_raw,
-            Some(previous) if !self.model_updated => previous,
+            Some(previous) if !self.model_updated || pending_start => previous,
             Some(previous) if stop_raw > previous => stop_raw,
             Some(previous) => maximum(previous - (input.car.v_ego * 0.05 + 0.5), stop_raw),
         };
         self.stop_x_rate_limited = Some(stop_rl);
         let mut stop_model = stop_rl;
-        let previous_traffic = self.traffic_state;
-        // carrot 00d9cae3b red-light slow-roll hold: while a red stop rolls
-        // to the line below 3 m/s, a green/off frame does not end it (the
-        // model planned "go" 2 m before a red line and the car accelerated
-        // 1.4 -> 10 km/h). Once stopped, a green starts the car as before.
-        let stop_hold = self.x_state == XState::E2eStop && input.car.v_ego < 3.;
-        if self.signal_detection_suspended {
-            self.traffic_state = TrafficState::Off;
-            self.stop_sign_count = 0;
-            self.start_sign_count = 0;
-        } else {
-            self.check_stopping(input, cruise, resumed)?;
-        }
-        if self.driving_mode == DrivingMode::High || self.config.traffic_light_mode == 0 {
-            self.traffic_state = TrafficState::Off;
-        }
         let start_read = match signals.as_deref_mut() {
             Some(source) => Some(source.start()?),
             None => None,
@@ -157,24 +173,31 @@ impl CarrotPlanner {
                 clock,
             )?;
         }
-        // The slow-roll hold keeps its stop target through off/green frames.
+        // A lead handover or a driver override still ends the stop immediately.
         if (matches!(self.traffic_state, TrafficState::Off | TrafficState::Green) && !stop_hold)
             || !self.stopping()
         {
             stop_model = 1000.;
         }
+        let travel = if self.model_updated {
+            input.car.v_ego * 0.05
+        } else {
+            0.
+        };
         if self.user_stop_distance >= 0. && !start_hold {
             self.signal_stop_owned = false;
             if self.signal_detection_suspended {
                 stop_model = 0.;
             }
-            self.user_stop_distance = maximum(0., self.user_stop_distance - input.car.v_ego * 0.05);
+            self.user_stop_distance = maximum(0., self.user_stop_distance - travel);
             self.actual_stop_distance = self.user_stop_distance;
             self.x_state = if self.user_stop_distance > 0. {
                 XState::E2eStop
             } else {
                 XState::E2eStopped
             };
+        } else {
+            self.actual_stop_distance = maximum(0., self.actual_stop_distance - travel);
         }
         self.mode = if start_hold {
             PlannerMode::Acc
@@ -183,7 +206,6 @@ impl CarrotPlanner {
         } else {
             mode
         };
-        self.actual_stop_distance = maximum(0., self.actual_stop_distance - input.car.v_ego * 0.05);
         if stop_model == 1000. {
             self.actual_stop_distance = 0.;
         } else if self.actual_stop_distance > 0. {

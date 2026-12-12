@@ -393,10 +393,125 @@ mod stop_release_tests {
             Ok(0.)
         }
     }
+
+    fn observation<'a>(car: &'a CarState, model: &'a Model, radar: &'a Radar) -> Input<'a> {
+        Input {
+            car,
+            model,
+            radar,
+            personality: Personality::Standard,
+            navigation: None,
+            navigation_receive_time: None,
+            mode_checks: false,
+            lane_valid: false,
+            model_ns: 0,
+            radar_ns: 0,
+            pose_ns: 0,
+            pose_valid: false,
+            yaw_rate: 0.,
+        }
+    }
+
+    fn step(planner: &mut CarrotPlanner, input: &Input<'_>) -> Result<(), Error> {
+        planner.update(
+            input,
+            80.,
+            PlannerMode::Acc,
+            &mut Settings,
+            &mut || 100.,
+            &mut || 100.,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn red_target_survives_off_and_green_candidates_until_release() -> Result<(), Error> {
+        let car = CarState {
+            v_ego: 11.,
+            ..CarState::default()
+        };
+        let radar = Radar::default();
+        let mut red = Model::default();
+        red.position.x = vec![25.; 33];
+        red.position.y = vec![0.; 33];
+        red.velocity.x = vec![11., 0.];
+        let mut go = red.clone();
+        go.position.x.fill(140.);
+        go.velocity.x[1] = 12.;
+        let mut planner = CarrotPlanner::new(&mut Settings)?;
+        let mut input = observation(&car, &red, &radar);
+        for _ in 0..10 {
+            input.model_ns += 50_000_000;
+            step(&mut planner, &input)?;
+        }
+        assert_eq!(planner.traffic_state, TrafficState::Red);
+        assert_eq!(planner.x_state, XState::E2eStop);
+        let mut remaining = planner.stop_distance;
+        assert!((20. ..25.).contains(&remaining));
+        input.model = &go;
+        // Four frames for the ten-sample speed average to reach 4.8 m/s,
+        // then twenty distinct start observations above 5 m/s.
+        for frame in 1_u64..=24 {
+            input.model_ns += 50_000_000;
+            remaining -= 11. * 0.05;
+            for _ in 0..2 {
+                input.radar_ns += 25_000_000;
+                step(&mut planner, &input)?;
+                let count = frame.saturating_sub(4);
+                assert_eq!(planner.start_sign_count, count);
+                if count < 20 {
+                    assert_eq!(planner.x_state, XState::E2eStop);
+                    assert_eq!(planner.stop_distance, remaining);
+                    assert_eq!(planner.x_stop, 25.);
+                    assert!(planner.cruise_speed < 11.);
+                } else {
+                    assert_eq!(planner.x_state, XState::E2eCruise);
+                    assert_eq!(planner.stop_distance, 1000.);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn radar_refresh_does_not_double_congestion_time_or_stop_travel() -> Result<(), Error> {
+        let car = CarState {
+            v_ego: 2.,
+            ..CarState::default()
+        };
+        let mut model = Model::default();
+        model.position.x = vec![8.; 33];
+        model.position.y = vec![0.; 33];
+        model.velocity.x = vec![2., 0.];
+        let mut radar = Radar::default();
+        radar.lead_one.status = true;
+        radar.lead_one.d_rel = 12.;
+        let mut planner = CarrotPlanner::new(&mut Settings)?;
+        let mut input = observation(&car, &model, &radar);
+        input.mode_checks = true;
+        planner.x_state = XState::E2eStop;
+        planner.user_stop_distance = 5.;
+        let mut remaining = 5.;
+        for frame in 1..=6 {
+            input.model_ns += 50_000_000;
+            remaining -= 2. * 0.05;
+            for _ in 0..2 {
+                input.radar_ns += 25_000_000;
+                step(&mut planner, &input)?;
+                let safe = planner.detector.mode(1) == DrivingMode::Safe;
+                assert_eq!(safe, frame == 6);
+                assert_eq!(planner.stop_distance, remaining);
+                assert_eq!(planner.user_stop_distance, remaining);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn two_planner_ticks_per_camera_frame_still_require_twenty_greens() -> Result<(), Error> {
         let mut planner = CarrotPlanner::new(&mut Settings)?;
         planner.x_state = XState::E2eStop;
+        planner.stop_distance = 1000.;
         let car = CarState {
             v_ego: 11.,
             ..CarState::default()
@@ -409,34 +524,13 @@ mod stop_release_tests {
         shorter.position.x[31] = 100.;
         shorter.velocity.x[1] = 10.;
         let radar = Radar::default();
-        let mut input = Input {
-            car: &car,
-            model: &model,
-            radar: &radar,
-            personality: Personality::Standard,
-            navigation: None,
-            navigation_receive_time: None,
-            mode_checks: false,
-            lane_valid: false,
-            model_ns: 0,
-            radar_ns: 0,
-            pose_ns: 0,
-            pose_valid: false,
-            yaw_rate: 0.,
-        };
+        let mut input = observation(&car, &model, &radar);
         for frame in 1..=20 {
             input.model = if frame == 2 { &shorter } else { &model };
             input.model_ns = frame * 50_000_000;
             for _ in 0..2 {
                 input.radar_ns += 25_000_000;
-                planner.update(
-                    &input,
-                    80.,
-                    PlannerMode::Acc,
-                    &mut Settings,
-                    &mut || 100.,
-                    &mut || 100.,
-                )?;
+                step(&mut planner, &input)?;
                 if frame == 2 {
                     // Stop medians are 140 and 120. A second tick adds no weight.
                     assert_eq!(planner.x_stop, 130.);
@@ -460,21 +554,7 @@ mod stop_release_tests {
             ..CarState::default()
         };
         let (model, radar) = (Model::default(), Radar::default());
-        let input = Input {
-            car: &car,
-            model: &model,
-            radar: &radar,
-            personality: Personality::Standard,
-            navigation: None,
-            navigation_receive_time: None,
-            mode_checks: false,
-            lane_valid: false,
-            model_ns: 0,
-            radar_ns: 0,
-            pose_ns: 0,
-            pose_valid: false,
-            yaw_rate: 0.,
-        };
+        let input = observation(&car, &model, &radar);
         // carrot 00d9cae3b: rolling to a red line below 3 m/s, even a steady
         // green does not release the stop.
         for (count, hold, released) in [

@@ -369,12 +369,18 @@ mod tests {
         let mut traffic = TrafficContext::default();
         traffic.update(1., &[moving(10.)], true, true, true);
         let invalid = [moving(35.), moving(f64::NAN)];
-        assert_eq!(traffic.update(1.1, &invalid, true, true, true), (true, false));
+        assert_eq!(
+            traffic.update(1.1, &invalid, true, true, true),
+            (true, false)
+        );
         assert_eq!(traffic.tracks.len(), 1);
         assert_eq!(traffic.tracks[0].observation.x, 10.);
         traffic.update(4., &[], true, true, true);
         assert_eq!(traffic.clear_since, Some(4.));
-        assert_eq!(traffic.update(f64::NAN, &[], true, true, true), (true, false));
+        assert_eq!(
+            traffic.update(f64::NAN, &[], true, true, true),
+            (true, false)
+        );
         assert_eq!(traffic.clear_since, None);
     }
 }

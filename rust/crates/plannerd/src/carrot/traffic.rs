@@ -11,12 +11,14 @@ use openpilot_control_policy::math::{interp, maximum, minimum};
 pub(super) const GREEN_RELEASE_FRAMES: u64 = 20;
 
 impl CarrotPlanner {
+    /// Return whether the horizon suggests starting. The raw speed can
+    /// preserve an existing stop while the filter catches up, never release it.
     pub(super) fn check_stopping(
         &mut self,
         input: &Input<'_>,
         cruise: f64,
         resumed: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let velocities = &input.model.velocity.x;
         let last_v = *velocities
             .last()
@@ -33,7 +35,8 @@ impl CarrotPlanner {
             self.velocity_filter.push(last_v);
         }
         let model_v = self.velocity_filter.mean()?;
-        let start = model_v > 5. || model_v > first_v + 2.;
+        let starts = |speed: f64| speed > 5. || speed > first_v + 2.;
+        let start = starts(model_v);
         let speed_kph = input.car.v_ego * 3.6;
         let stop = if speed_kph < 1. {
             model_x < 20. && model_v < 10.
@@ -75,7 +78,7 @@ impl CarrotPlanner {
         } else {
             TrafficState::Off
         };
-        Ok(())
+        Ok(!stop && (start || starts(last_v)))
     }
 
     pub(super) fn transition(
@@ -149,7 +152,7 @@ impl CarrotPlanner {
                                 (Some(first), Some(last)) => *last < maximum(3., first * 0.7),
                                 _ => false,
                             };
-                            let update = self.model_updated && planned_stop;
+                            let update = self.model_updated && car.v_ego < 3. && planned_stop;
                             if update && self.actual_stop_distance > 10. {
                                 if let Some(&x) = input.model.position.x.get(31) {
                                     let hold = x * interp(x, &[0., 50.], &[1., ratio])?;
@@ -157,7 +160,7 @@ impl CarrotPlanner {
                                         0.1 * (hold - self.actual_stop_distance);
                                 }
                             }
-                        } else if stop > 10. {
+                        } else if self.model_updated && stop > 10. {
                             self.actual_stop_distance = stop;
                         }
                         *stop_model = 0.;
