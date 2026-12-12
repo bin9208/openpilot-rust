@@ -104,14 +104,7 @@ impl NooSignalStop {
         // The light and the stop line, once per new sample.
         let sample = cs.sample;
         let recent = sample > 0 && sample <= now && now - sample <= MAX_AGE_NS;
-        let vehicle_ready = cs.drive
-            && cs.can_valid
-            && !cs.sensors_invalid
-            && !cs.door_open
-            && !cs.seatbelt_unlatched
-            && !cs.parking_brake
-            && !cs.acc_faulted
-            && !cs.esp_disabled;
+        let vehicle_ready = cs.vehicle_ready();
         let fresh = cs.valid && speed_valid && recent && vehicle_ready;
         // Count observations, not elapsed time across a camera outage. A repeated
         // read of the same fresh sample neither advances nor breaks a streak.

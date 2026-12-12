@@ -33,6 +33,19 @@ pub struct Car {
     pub status: String,
 }
 
+impl Car {
+    pub(crate) fn vehicle_ready(&self) -> bool {
+        self.drive
+            && self.can_valid
+            && !self.sensors_invalid
+            && !self.door_open
+            && !self.seatbelt_unlatched
+            && !self.parking_brake
+            && !self.acc_faulted
+            && !self.esp_disabled
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Decision {
     pub active: bool,
@@ -104,14 +117,7 @@ impl TeslaTrafficStop {
             || self.overridden
             || !speed.is_finite()
             || speed < 0.
-            || !cs.drive
-            || !cs.can_valid
-            || cs.sensors_invalid
-            || cs.door_open
-            || cs.seatbelt_unlatched
-            || cs.parking_brake
-            || cs.acc_faulted
-            || cs.esp_disabled
+            || !cs.vehicle_ready()
         {
             self.clear(now);
             return idle(if self.overridden {

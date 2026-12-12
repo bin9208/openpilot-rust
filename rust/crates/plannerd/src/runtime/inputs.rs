@@ -49,6 +49,7 @@ impl Decoded {
         let selfdrive = views.selfdrive()?;
         let pose = views.pose()?;
         let angular = pose.get_angular_velocity_device()?;
+        let tesla = tesla_car(views.car()?)?;
         Ok(longitudinal_planner::Input {
             carrot: carrot::Input {
                 car: &self.car,
@@ -60,13 +61,18 @@ impl Decoded {
                 navigation: self.navigation.as_ref(),
                 navigation_receive_time: Some(views.0.topic("carrotMan")?.receive_time),
                 mode_checks: views.0.all_checks(&["carState", "radarState"])?,
-                lane_valid: views.available(&["carState", "modelV2", "radarState"])?,
+                lane_valid: tesla.drive
+                    && tesla.can_valid
+                    && !tesla.sensors_invalid
+                    && views.available(&["carState", "modelV2", "radarState"])?
+                    && crate::radar_decode::healthy(views.radar()?.get_radar_errors()?),
                 model_ns: views.0.topic("modelV2")?.log_mono_time,
                 radar_ns: views.0.topic("radarState")?.log_mono_time,
                 pose_ns: views.0.topic("livePose")?.log_mono_time,
                 pose_valid: views.available(&["livePose"])?
                     && pose.get_inputs_o_k()
                     && pose.get_sensors_o_k()
+                    && pose.get_posenet_o_k()
                     && angular.get_valid(),
                 yaw_rate: f64::from(angular.get_z()),
             },
@@ -84,8 +90,8 @@ impl Decoded {
                 "modelV2",
             ])?,
             navigation_seen: views.0.topic("carrotMan")?.seen,
-            tesla: tesla_car(views.car()?)?,
-            noo: noo_car(views)?,
+            noo: noo_car(views, &tesla)?,
+            tesla,
             long_active_checks: views.control()?.get_long_active()
                 && views.0.all_checks(&[
                     "carState",
@@ -119,7 +125,7 @@ fn tesla_car(
         gas_pressed: cs.get_gas_pressed(),
         brake_pressed: cs.get_brake_pressed(),
         drive: cs.get_gear_shifter() == Ok(GearShifter::Drive),
-        can_valid: cs.get_can_valid(),
+        can_valid: cs.get_can_valid() && !cs.get_can_timeout(),
         sensors_invalid: cs.get_vehicle_sensors_invalid(),
         door_open: cs.get_door_open(),
         seatbelt_unlatched: cs.get_seatbelt_unlatched(),
@@ -142,7 +148,10 @@ fn tesla_car(
 
 /// The NOO model's stop-line sample (`nooAux`, drivingd `noo_aux.rs`): its light
 /// and filtered stop line, with this carState's checks.
-fn noo_car(views: &Views<'_>) -> Result<Option<crate::tesla_traffic_stop::Car>, Error> {
+fn noo_car(
+    views: &Views<'_>,
+    vehicle: &crate::tesla_traffic_stop::Car,
+) -> Result<Option<crate::tesla_traffic_stop::Car>, Error> {
     let topic = views.0.topic("nooAux")?;
     if !topic.seen {
         return Ok(None);
@@ -151,17 +160,40 @@ fn noo_car(views: &Views<'_>) -> Result<Option<crate::tesla_traffic_stop::Car>, 
         return Ok(None);
     };
     let aux = aux?;
-    let mut car = tesla_car(views.car()?)?;
-    car.valid = topic.valid && topic.alive;
-    car.sample = aux.get_sample_boot_time();
-    car.stop_line_distance = f64::from(aux.get_stop_line_distance());
-    car.light = aux.get_light();
-    car.light_held = crate::noo_signal_stop::held_light(
-        car.light,
-        aux.get_model_light(),
-        aux.get_turn(),
-        aux.get_left_arrow_prob(),
-    );
-    car.status = String::new();
-    Ok(Some(car))
+    let light = aux.get_light();
+    Ok(Some(crate::tesla_traffic_stop::Car {
+        valid: topic.valid && topic.alive,
+        sample: aux.get_sample_boot_time(),
+        stop_line_distance: f64::from(aux.get_stop_line_distance()),
+        light,
+        light_held: crate::noo_signal_stop::held_light(
+            light,
+            aux.get_model_light(),
+            aux.get_turn(),
+            aux.get_left_arrow_prob(),
+        ),
+        status: String::new(),
+        ..*vehicle
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_can_timeout_invalidates_even_a_nominally_valid_vehicle() -> Result<(), Error> {
+        use openpilot_cereal::car_capnp::car_state;
+
+        for timeout in [false, true] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut state = message.init_root::<car_state::Builder>();
+            state.set_gear_shifter(car_state::GearShifter::Drive);
+            state.set_can_valid(true);
+            state.set_can_timeout(timeout);
+            let car = tesla_car(message.get_root_as_reader()?)?;
+            assert_eq!(car.can_valid, !timeout);
+        }
+        Ok(())
+    }
 }
