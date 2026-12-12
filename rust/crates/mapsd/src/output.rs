@@ -76,7 +76,9 @@ pub fn changed_image(last_render: &mut Option<u64>, now_ns: u64) -> Option<Vec<u
 fn changed_at(path: &Path, last_render: &mut Option<u64>, now_ns: u64) -> Option<Vec<u8>> {
     if let Some((file, map)) = open_map(path) {
         let stamp = map.rendered_ns;
-        let fresh = now_ns.checked_sub(stamp).is_some_and(|age| age < 500_000_000);
+        let fresh = now_ns
+            .checked_sub(stamp)
+            .is_some_and(|age| age < 500_000_000);
         if map.valid && stamp != 0 && fresh {
             // Camera frames arrive faster than mapsd renders the 256x256 image.
             if *last_render == Some(stamp) {
