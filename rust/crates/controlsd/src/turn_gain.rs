@@ -24,7 +24,10 @@ const K_FULL: f64 = 0.02;
 /// Curvature after the gain: `gain` is `TurnCurvGain` / 100.
 #[must_use]
 pub fn apply(curvature: f64, speed: f64, gain: f64) -> f64 {
-    if gain.is_nan() || gain <= 1.0 || !curvature.is_finite() {
+    if !gain.is_finite() || gain <= 1.0 || !curvature.is_finite() {
+        return curvature;
+    }
+    if !speed.is_finite() || speed < 0. {
         return curvature;
     }
     let gain = gain.min(2.0);
@@ -67,5 +70,9 @@ mod tests {
     fn capped_at_two_and_safe_with_nan() {
         assert!((apply(0.03, 5., 5.0) - 0.06).abs() < 1e-12);
         assert!(apply(f64::NAN, 5., 1.2).is_nan());
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.] {
+            assert_eq!(apply(0.03, invalid, 1.2), 0.03);
+            assert_eq!(apply(-0.03, 5., invalid), -0.03);
+        }
     }
 }

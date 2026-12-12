@@ -23,6 +23,13 @@ use openpilot_control_policy::{
 /// `openpilot_torqued::CONTROLS_LATERAL_SMOOTH_S`.
 pub const LANELESS_SMOOTH_S: f64 = 0.1;
 
+/// The model's left/right turn and lane change probabilities (desire indices 1..=4).
+fn keeping_lane(desire: &[f64]) -> bool {
+    desire.get(1..5).is_some_and(|moves| {
+        moves.iter().all(|p| (0.0..=1.0).contains(p)) && moves.iter().sum::<f64>() < 0.2
+    })
+}
+
 pub struct Command {
     pub enabled: bool,
     pub lateral: bool,
@@ -230,6 +237,7 @@ impl Controls {
                 },
             )
         };
+        let model_current = input.model_checks && !input.model.jetlink_latched;
         // (aim, smoothing time constant applied to it)
         let (aim, filter) = if !lateral {
             (self.curvature, None)
@@ -245,14 +253,20 @@ impl Controls {
             } else {
                 (lag()?, Some(tau))
             }
+        } else if !model_current {
+            // Do not amplify a stale request or learn lane geometry from it.
+            (input.model.desired_curvature, Some(LANELESS_SMOOTH_S))
         } else {
             let model = &input.model;
-            let turn_or_lane = model.desire.iter().skip(1).take(4).sum::<f64>() >= 0.2;
             let atc = input.carrot.turn_type.as_str();
             let atc_idle = matches!(atc, "" | "none" | "straight") || atc.ends_with(" prepare");
+            let lane_keeping = !model.lane_change
+                && !cs.steering_pressed
+                && atc_idle
+                && keeping_lane(&model.desire);
             let correction = self.centering.update(&Sample {
                 strength: f64::from(params.integer("LanelessCentering")?) * 0.01,
-                allowed: !model.lane_change && !turn_or_lane && atc_idle && !cs.steering_pressed,
+                allowed: lane_keeping,
                 speed: cs.speed,
                 model_curvature: model.desired_curvature,
                 lane_x: &model.lane_x,
@@ -279,14 +293,11 @@ impl Controls {
                 });
             let pocket = self.pocket_hold.update(&crate::pocket_hold::Sample {
                 strength: f64::from(params.integer("PocketLaneHold")?) * 0.01,
-                allowed: !model.lane_change
-                    && !turn_or_lane
-                    && atc_idle
+                allowed: lane_keeping
                     // the pocket is where navigation wants the car
                     && !atc.contains("left")
                     && !atc.starts_with("uturn")
-                    && !cs.blinker
-                    && !cs.steering_pressed,
+                    && !cs.blinker,
                 speed: cs.speed,
                 model_curvature: model.desired_curvature,
                 lane_x: &model.lane_x,
@@ -299,23 +310,23 @@ impl Controls {
                 path_x: &model.path_x,
                 path_y: &model.path_y,
             });
-            (
+            let turn = if model.lane_change {
+                model.desired_curvature
+            } else {
                 crate::turn_gain::apply(
                     model.desired_curvature,
                     cs.speed,
                     f64::from(params.integer("TurnCurvGain")?) * 0.01,
-                ) + correction
-                    + boost
-                    + pocket,
-                Some(LANELESS_SMOOTH_S),
-            )
+                )
+            };
+            (turn + correction + boost + pocket, Some(LANELESS_SMOOTH_S))
         };
         self.target = aim;
         let new = match filter {
             Some(tau) => smooth(aim, self.desired, tau),
             None => aim,
         };
-        if !lateral || self.lane_lines || self.config.meb() {
+        if !lateral || self.lane_lines || self.config.meb() || !model_current {
             self.centering = Centering::default();
             self.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
             self.pocket_hold = crate::pocket_hold::PocketHold::default();
@@ -389,5 +400,19 @@ impl Controls {
         };
         crate::sanitize::apply(&mut command, self.longitudinal.state)?;
         Ok(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keeping_lane;
+
+    #[test]
+    fn lane_corrections_require_a_complete_quiet_maneuver_prediction() {
+        assert!(keeping_lane(&[0.9, 0.05, 0.05, 0., 0.]));
+        assert!(!keeping_lane(&[0.8, 0., 0.1, 0., 0.1]));
+        assert!(!keeping_lane(&[1., 0., 0., 0.]));
+        assert!(!keeping_lane(&[1., f64::NAN, 0., 0., 0.]));
+        assert!(!keeping_lane(&[1., -0.2, 0.3, 0., 0.]));
     }
 }
