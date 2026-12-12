@@ -932,9 +932,9 @@ impl DesireHelper {
         // steering torque or a lamp acknowledgement; all FSM gates remain.
         let now = input.indicator.now;
         let assistant_direction = {
-            let voice_side = self.assistant.active.as_ref().map(|a| a.direction.clone());
+            let voice_side = self.assistant.active.as_ref().map(|a| a.direction.as_str());
             let opposite_torque = car.steering_pressed
-                && match voice_side.as_deref() {
+                && match voice_side {
                     Some("left") => car.steering_torque < 0.,
                     Some("right") => car.steering_torque > 0.,
                     _ => false,
@@ -942,7 +942,7 @@ impl DesireHelper {
             let owned = !self.assistant.signal_id().is_empty();
             let raw_lamps = u8::from(car.left_blinker) | (u8::from(car.right_blinker) << 1);
             let expected = if owned {
-                if voice_side.as_deref() == Some("left") {
+                if voice_side == Some("left") {
                     1
                 } else {
                     2
@@ -1361,8 +1361,8 @@ impl DesireHelper {
                                     // delayed blink must never become driver input.
                                     self.boundary_indicator.own(now, blinker);
                                     self.own_lamp_solo = false;
-                                    let d = assistant_direction.clone().unwrap_or_default();
-                                    can_start = self.assistant.request_signal(now, &d, car);
+                                    let d = assistant_direction.as_deref().unwrap_or_default();
+                                    can_start = self.assistant.request_signal(now, d, car);
                                 } else if !self.assistant.signal_id().is_empty() {
                                     // Once armed, losing admission cancels the attempt.
                                     can_start = false;
