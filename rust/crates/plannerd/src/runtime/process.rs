@@ -2,7 +2,7 @@ use super::{views::Views, Output, Planner};
 use crate::{platform::Clock, radar_decode, types::PlannerMode, Error};
 use openpilot_cereal::log_capnp::longitudinal_plan::PlanningTrigger;
 use openpilot_logging::{Fields, Number, Value};
-use openpilot_messaging::state::State;
+use openpilot_messaging::state::{State, Topic};
 use std::time::Duration;
 mod lateral;
 mod longitudinal;
@@ -53,6 +53,13 @@ fn current_stamp(stamp: u64, now: u64, frequency: f64) -> bool {
         && Duration::from_nanos(now - stamp).as_secs_f64() < 10. / frequency
 }
 
+fn current_sample(topic: &Topic, now: u64) -> bool {
+    topic.seen
+        && topic.valid
+        && topic.alive
+        && current_stamp(topic.log_mono_time, now, topic.service.frequency)
+}
+
 const LIVE_MAX_AGE: Duration = Duration::from_millis(100);
 
 fn live_stamp_recent(stamp: u64, now: u64) -> bool {
@@ -77,25 +84,17 @@ impl Planner {
         let radar_topic = state.topic("radarState")?;
         let now = clock.monotonic();
         let now_ns = (now * 1e9).round() as u64;
-        let radar_valid = radar_topic.valid
-            && radar_topic.alive
-            && current_stamp(
-                radar_topic.log_mono_time,
-                now_ns,
-                radar_topic.service.frequency,
-            )
+        let radar_valid = current_sample(radar_topic, now_ns)
             && radar_decode::healthy(radar_state.get_radar_errors()?);
         if radar_topic.updated {
             self.fast
                 .observe(&radar, radar_topic.log_mono_time, radar_valid);
         }
         let model_topic = state.topic("modelV2")?;
-        let model_ready = model_topic.seen
-            && current_stamp(
-                model_topic.log_mono_time,
-                now_ns,
-                model_topic.service.frequency,
-            );
+        let model_ready = current_sample(model_topic, now_ns);
+        if !model_ready {
+            self.carrot.interrupt_model();
+        }
         let live = state.topic("liveTracks")?;
         // A delayed frame can have a recent receive time and an old source stamp.
         let recent = live.fresh(now, LIVE_MAX_AGE.as_secs_f64())
@@ -103,8 +102,6 @@ impl Planner {
         let experimental = views.selfdrive()?.get_experimental_mode();
         let use_live = self.live_tracks
             && model_ready
-            && model_topic.valid
-            && model_topic.alive
             && !experimental
             && self.carrot.mode == PlannerMode::Acc
             && recent
@@ -161,6 +158,27 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_invalid_model_is_unavailable_to_both_trigger_paths() {
+        use openpilot_cereal::log_capnp::event;
+
+        let mut state = State::new(&["modelV2"], Default::default()).unwrap();
+        let mut stamp = 1_000_000_000;
+        for (received, valid) in [(1.02, true), (1.07, false), (1.12, true)] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut root = message.init_root::<event::Builder>();
+            root.set_valid(valid);
+            root.set_log_mono_time(stamp);
+            let _ = root.init_model_v2();
+            let bytes = capnp::serialize::write_message_to_words(&message);
+            state.update(received, &[bytes]).unwrap();
+            let model = state.topic("modelV2").unwrap();
+            assert!(model.updated && model.alive);
+            assert_eq!(current_sample(model, stamp + 20_000_000), valid);
+            stamp += 50_000_000;
+        }
+    }
 
     #[test]
     fn live_radar_cannot_extend_the_lifetime_of_an_old_model() {

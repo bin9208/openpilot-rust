@@ -202,9 +202,33 @@ impl CarrotPlanner {
         })
     }
 
+    // Camera loss breaks consecutive observations. Keep stops already
+    // owned by the driver or the signal guard.
+    pub(crate) fn interrupt_model(&mut self) {
+        self.last_model_ns = None;
+        self.model_updated = false;
+        self.start_sign_count = 0;
+        self.stop_sign_count = 0;
+        self.traffic_state_carrot = 0;
+        self.velocity_filter.clear();
+        self.stop_filter.clear();
+        self.stop_filter2.clear();
+        self.matcher.clear_pending();
+        self.detector.reset_evidence();
+        self.desire_state_count = 0;
+        self.lane_change_tracker.reset();
+        self.lane_change_model_ns = 0;
+    }
+
     // Several liveTracks ticks may use the same camera result. Only a newer
     // model advances sample windows and frame-based confirmations.
     fn observe_model(&mut self, stamp: u64) {
+        // No process tick is guaranteed during a gap of ten model periods.
+        if let Some(last) = self.last_model_ns {
+            if stamp.saturating_sub(last) >= 500_000_000 {
+                self.interrupt_model();
+            }
+        }
         self.model_updated = self.last_model_ns.is_none_or(|last| stamp > last);
         if self.model_updated {
             self.last_model_ns = Some(stamp);
@@ -469,6 +493,45 @@ mod stop_release_tests {
                     assert_eq!(planner.stop_distance, 1000.);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn camera_loss_restarts_green_confirmation_and_keeps_the_line() -> Result<(), Error> {
+        let car = CarState {
+            v_ego: 11.,
+            ..CarState::default()
+        };
+        let mut go = Model::default();
+        go.position.x = vec![140.; 33];
+        go.position.y = vec![0.; 33];
+        go.velocity.x = vec![11., 12.];
+        let radar = Radar::default();
+        for explicit_loss in [false, true] {
+            let mut planner = CarrotPlanner::new(&mut Settings)?;
+            planner.x_state = XState::E2eStop;
+            planner.actual_stop_distance = 40.;
+            planner.stop_distance = 40.;
+            planner.x_stop = 40.;
+            let mut input = observation(&car, &go, &radar);
+            for _ in 0..19 {
+                input.model_ns += 50_000_000;
+                step(&mut planner, &input)?;
+            }
+            assert_eq!(planner.start_sign_count, 19);
+            let distance = planner.stop_distance;
+            if explicit_loss {
+                planner.interrupt_model();
+                input.model_ns += 50_000_000;
+            } else {
+                input.model_ns += 500_000_000;
+            }
+            step(&mut planner, &input)?;
+            assert_eq!(planner.start_sign_count, 1);
+            assert_eq!(planner.x_state, XState::E2eStop);
+            assert_eq!(planner.stop_distance, distance - 11. * 0.05);
+            assert_eq!(planner.x_stop, 40.);
         }
         Ok(())
     }

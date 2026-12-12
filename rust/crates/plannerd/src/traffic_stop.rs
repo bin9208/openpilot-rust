@@ -26,7 +26,7 @@ pub struct TrafficStopModelLeadMatcher {
 }
 
 impl TrafficStopModelLeadMatcher {
-    fn clear_pending(&mut self) {
+    pub(crate) fn clear_pending(&mut self) {
         self.distances.clear();
         self.velocities.clear();
         self.match_count = 0;
