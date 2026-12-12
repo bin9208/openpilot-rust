@@ -31,6 +31,7 @@ pub const PASSED_M: f64 = -3.;
 
 const RED: u8 = 1;
 const GREEN: u8 = 2;
+const YELLOW: u8 = 3;
 
 fn idle(reason: &str) -> Decision {
     Decision {
@@ -81,11 +82,8 @@ impl NooSignalStop {
             0.
         };
         self.last_now = now;
-        let speed = if cs.v_ego.is_finite() {
-            cs.v_ego.max(0.)
-        } else {
-            0.
-        };
+        let speed_valid = cs.v_ego.is_finite() && cs.v_ego >= 0.;
+        let speed = if speed_valid { cs.v_ego } else { 0. };
         let step = speed * dt;
         if self.active {
             self.distance -= step;
@@ -97,7 +95,15 @@ impl NooSignalStop {
 
         // The light and the stop line, once per new sample.
         let sample = cs.sample;
-        let fresh = cs.valid && 0 < sample && sample <= now && now - sample <= MAX_AGE_NS;
+        let recent = sample > 0 && sample <= now && now - sample <= MAX_AGE_NS;
+        let fresh = cs.valid && speed_valid && recent;
+        // Count observations, not elapsed time across a camera outage. A repeated
+        // read of the same fresh sample neither advances nor breaks a streak.
+        let gap = sample.checked_sub(self.last_sample);
+        if !fresh || gap.is_none_or(|elapsed| elapsed > MAX_AGE_NS) {
+            self.red_count = 0;
+            self.green_count = 0;
+        }
         if fresh && sample > self.last_sample {
             self.last_sample = sample;
             let age = (now - sample) as f64 / 1e9;
@@ -111,7 +117,7 @@ impl NooSignalStop {
                     if self.red_count == 0 {
                         self.red_since = sample;
                     }
-                    self.red_count += 1;
+                    self.red_count = self.red_count.saturating_add(1);
                     self.last_red = sample;
                     self.green_count = 0;
                 }
@@ -119,7 +125,7 @@ impl NooSignalStop {
                     if self.green_count == 0 {
                         self.green_since = sample;
                     }
-                    self.green_count += 1;
+                    self.green_count = self.green_count.saturating_add(1);
                     self.red_count = 0;
                 }
                 _ => {
@@ -127,7 +133,7 @@ impl NooSignalStop {
                     self.green_count = 0;
                 }
             }
-            if cs.light != 0 {
+            if matches!(cs.light, RED | GREEN | YELLOW) {
                 self.last_light = sample;
             }
             if self.active && self.line.is_finite() {
@@ -144,6 +150,8 @@ impl NooSignalStop {
         }
         if !engaged {
             self.released = None;
+            self.red_count = 0;
+            self.green_count = 0;
         }
         if !engaged
             || !control_active
@@ -313,6 +321,51 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_cannot_finish_a_red_or_release_a_held_stop_on_one_green() {
+        let mut drive = Drive::new(0., 2.5);
+        drive.run(3, RED, false);
+        drive.now += MAX_AGE_NS;
+        assert_eq!(drive.run(1, RED, false).reason, "confirming");
+        assert!(drive.run(4, RED, false).hold);
+        assert!(drive.run(2, GREEN, false).hold);
+        drive.now += MAX_AGE_NS;
+        assert!(drive.run(1, GREEN, false).hold);
+        assert!(drive.run(9, GREEN, false).hold);
+        assert_eq!(drive.run(1, GREEN, false).reason, "green_released");
+    }
+
+    #[test]
+    fn stale_or_invalid_samples_cannot_confirm_a_stop() {
+        let mut drive = Drive::new(10., 60.);
+        drive.run(3, RED, false);
+        let mut car = drive.car(RED, false);
+        for _ in 0..6 {
+            drive.now += FRAME;
+            assert!(!drive.stop.update(&car, drive.now, true, true).active);
+        }
+        car.valid = false;
+        assert!(!drive.stop.update(&car, drive.now, true, true).active);
+        assert_eq!(drive.run(1, RED, false).reason, "confirming");
+        drive.run(2, RED, false);
+        let car = drive.car(RED, false);
+        assert!(!drive.stop.update(&car, drive.now, false, false).active);
+        assert_eq!(drive.run(2, RED, false).reason, "confirming");
+    }
+
+    #[test]
+    fn a_bad_speed_does_not_turn_a_new_red_into_a_stationary_hold() {
+        for speed in [f64::NAN, f64::INFINITY, -1.] {
+            let mut drive = Drive::new(0., 2.5);
+            drive.run(4, RED, false);
+            drive.now += FRAME;
+            let mut car = drive.car(RED, false);
+            car.v_ego = speed;
+            let d = drive.stop.update(&car, drive.now, true, true);
+            assert!(!d.active && !d.hold);
+        }
+    }
+
+    #[test]
     fn no_line_or_too_close_is_no_stop() {
         let mut drive = Drive::new(10., f64::NAN);
         assert_eq!(drive.run(10, RED, false).reason, "no_stop_line");
@@ -378,6 +431,15 @@ mod tests {
         assert!(drive.run(6, RED, false).hold);
         let d = drive.run(200, 0, false);
         assert!(d.active && d.hold, "{d:?}");
+    }
+
+    #[test]
+    fn unknown_colour_does_not_keep_a_lost_signal_alive() {
+        let mut drive = Drive::new(10., 60.);
+        assert!(drive.run(6, RED, false).active);
+        let d = drive.run(41, u8::MAX, false);
+        assert!(d.warn && !d.active);
+        assert_eq!(d.reason, "signal_lost");
     }
 
     #[test]

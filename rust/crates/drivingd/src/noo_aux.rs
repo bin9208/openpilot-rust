@@ -39,7 +39,7 @@ pub const LIGHT_HOLD_S: f64 = 0.5;
 pub const LOST_AFTER_M: f64 = 40.;
 /// Model stop-line distances outside this range are not used (labels reach about 60 m).
 pub const STOP_RANGE_M: [f64; 2] = [1., 80.];
-/// A sighting this far from the track (or 25 %) is an outlier; three in a row restart it.
+/// A sighting this far from the track (or 25 %) starts a replacement candidate.
 pub const STOP_TOLERANCE_M: f64 = 5.;
 pub const STOP_GAIN: f64 = 0.3;
 /// Consistent sightings, none more than [`LIGHT_HOLD_S`] apart, before a new line is used.
@@ -103,6 +103,8 @@ pub fn turn_here(turn_m: f64, stop_m: Option<f64>) -> bool {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Output {
+    /// A finite observation from a valid model frame.
+    pub valid: bool,
     /// After the hold and the turn rules.
     pub light: u8,
     /// This frame's model colour.
@@ -134,13 +136,12 @@ pub struct Output {
     pub lane_changes: i16,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Filter {
     last_now: Option<f64>,
     stop_m: Option<f64>,
     seen_at: f64,
     since_seen_m: f64,
-    outliers: u32,
     /// A new line being confirmed: distance, sightings, last sighting time.
     candidate: Option<(f64, u32, f64)>,
     light: u8,
@@ -192,7 +193,7 @@ impl Filter {
                     } else {
                         i8::MAX
                     };
-                    self.lane = (self.lane + step).clamp(1, top);
+                    self.lane = self.lane.saturating_add(step).clamp(1, top);
                     self.lane_source = 3;
                 }
                 self.changing = 0;
@@ -263,20 +264,16 @@ impl Filter {
     fn sighting(&mut self, seen: f64, now: f64) {
         let tolerance = |d: f64| STOP_TOLERANCE_M.max(0.25 * d.abs());
         if let Some(d) = self.stop_m {
-            self.stop_m = Some(if (seen - d).abs() <= tolerance(d) {
-                self.outliers = 0;
-                d + STOP_GAIN * (seen - d)
-            } else if self.outliers < 2 {
-                self.outliers += 1;
-                d
-            } else {
-                self.outliers = 0;
-                seen
-            });
-            self.seen_at = now;
-            self.since_seen_m = 0.;
-            return;
+            if (seen - d).abs() <= tolerance(d) {
+                self.stop_m = Some(d + STOP_GAIN * (seen - d));
+                self.candidate = None;
+                self.seen_at = now;
+                self.since_seen_m = 0.;
+                return;
+            }
         }
+        // A rejected sighting neither refreshes the tracked line nor proves
+        // that unrelated outliers belong to one replacement line.
         let candidate = match self.candidate {
             Some((d, n, _)) if (seen - d).abs() <= tolerance(d) => {
                 (d + STOP_GAIN * (seen - d), n + 1, now)
@@ -286,7 +283,6 @@ impl Filter {
         if candidate.1 >= STOP_CONFIRM {
             self.candidate = None;
             self.stop_m = Some(candidate.0);
-            self.outliers = 0;
             self.seen_at = now;
             self.since_seen_m = 0.;
         } else {
@@ -295,9 +291,18 @@ impl Filter {
     }
 
     pub fn update(&mut self, aux: &[f32; NOO_AUX_LEN], v_ego: f64, now: f64) -> Output {
+        if !now.is_finite() || !v_ego.is_finite() || !aux.iter().all(|x| x.is_finite()) {
+            // A bad logit must not become a colour or poison the line smoother.
+            // Retain a previous lane block until there is another usable frame.
+            return Output {
+                line_block: self.line_block,
+                line_probs: self.line_probs.unwrap_or_default(),
+                ..Output::default()
+            };
+        }
         let dt = self.last_now.map_or(0., |last| now - last);
         self.last_now = Some(now);
-        let v = if v_ego.is_finite() { v_ego.max(0.) } else { 0. };
+        let v = v_ego.max(0.);
         if !(0. ..=0.5).contains(&dt) {
             // A clock jump or a long gap (model restart): nothing carried over.
             self.stop_m = None;
@@ -374,6 +379,7 @@ impl Filter {
             (_, light) => light,
         };
         Output {
+            valid: true,
             light,
             model_light,
             probs,
@@ -423,7 +429,7 @@ pub fn message(
 ) -> Result<Vec<u8>, Error> {
     let mut message = capnp::message::Builder::new_default();
     let mut event = message.init_root::<event::Builder>();
-    event.set_valid(true);
+    event.set_valid(out.valid);
     event.set_log_mono_time(mono_ns);
     let mut m = event.init_noo_aux();
     m.set_version(0);
@@ -594,6 +600,21 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_outliers_do_not_move_or_refresh_the_tracked_line() {
+        let mut f = Filter::default();
+        let (_, t) = confirm(&mut f, RED, 30., 0., 0.);
+        for (index, distance) in [60., 10., 70., 30.].into_iter().enumerate() {
+            let age = (index + 1) as f64 * 0.05;
+            let out = f.update(&aux(RED, false, Some(distance)), 0., t + age);
+            assert!((out.stop_m.unwrap() - 30.).abs() < 1e-3);
+            let expected = if index == 3 { 0. } else { age };
+            assert!((out.stop_age_s - expected).abs() < 1e-6);
+        }
+        let out = f.update(&aux(RED, false, Some(60.)), 0., t + 0.25);
+        assert!((out.stop_m.unwrap() - 30.).abs() < 1e-3);
+    }
+
+    #[test]
     fn a_dropped_frame_keeps_the_colour_for_half_a_second() {
         let mut f = Filter::default();
         f.update(&aux(RED, false, None), 5., 0.);
@@ -732,6 +753,18 @@ mod tests {
     }
 
     #[test]
+    fn lane_count_saturates_when_the_map_has_no_upper_bound() {
+        let mut f = Filter {
+            lane: i8::MAX,
+            ..Filter::default()
+        };
+        f.lane_change(2, 2);
+        f.lane_change(3, 2);
+        assert_eq!(f.lane, i8::MAX);
+        assert_eq!(f.lane_changes, 1);
+    }
+
+    #[test]
     fn turn_reads_the_current_guidance_class_and_distance() {
         let at = |turn_type, distance_m| noo::Inputs {
             navi: Some(noo::Navi {
@@ -752,6 +785,26 @@ mod tests {
     }
 
     #[test]
+    fn invalid_logits_are_not_published_as_valid_or_folded_into_lane_history() {
+        let mut f = Filter::default();
+        let (before, t) = hold(&mut f, &lines(&[0]), 20, 0.);
+        let mut bad = aux(GREEN, false, None);
+        bad[0] = f32::NAN;
+        bad[10] = f32::INFINITY;
+        let out = f.update(&bad, 5., t + 0.05);
+        assert!(!out.valid);
+        assert_eq!(out.light, NONE);
+        assert_eq!(out.line_block, before.line_block);
+        let bytes = message(&bad, &out, 8, 12, 14).unwrap();
+        let reader =
+            capnp::serialize::read_message(&mut bytes.as_slice(), Default::default()).unwrap();
+        assert!(!reader.get_root::<event::Reader>().unwrap().get_valid());
+        let recovered = f.update(&lines(&[0]), 5., t + 0.1);
+        assert!(recovered.valid && recovered.line_block[0]);
+        assert!(recovered.line_probs.iter().all(|p| p.is_finite()));
+    }
+
+    #[test]
     fn the_message_carries_the_raw_values_and_a_nan_line() {
         let a = aux(GREEN, false, None);
         let mut f = Filter::default();
@@ -760,6 +813,7 @@ mod tests {
         let reader =
             capnp::serialize::read_message(&mut bytes.as_slice(), Default::default()).unwrap();
         let e = reader.get_root::<event::Reader>().unwrap();
+        assert!(e.get_valid());
         let Ok(event::Which::NooAux(Ok(m))) = e.which() else {
             panic!("not nooAux");
         };

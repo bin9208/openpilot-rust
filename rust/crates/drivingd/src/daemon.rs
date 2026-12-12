@@ -461,23 +461,16 @@ pub fn run(
         let inference_cpu_ms = (thread_cpu() - inference_cpu_start) * 1000.0;
         let published = prediction.is_some();
         if let Some(prediction) = prediction {
-            // NooLaneLineGuard: no block on a frame without the aux head.
+            // Use the current lines for desire, but commit the filter only once
+            // this frame has passed the same publication deadline as modelV2.
             let mut noo_line_block = [false; 2];
-            if let Some(aux) = prediction.noo_aux.as_ref() {
+            let pending_aux = prediction.noo_aux.as_ref().map(|aux| {
                 let aux_now = process::monotonic();
-                let out = noo_aux_filter.update(aux, f64::from(sources.car.get_v_ego()), aux_now);
+                let mut next = noo_aux_filter.clone();
+                let out = next.update(aux, v_ego, aux_now);
                 noo_line_block = out.line_block;
-                publishers.send(
-                    "nooAux",
-                    &noo_aux::message(
-                        aux,
-                        &out,
-                        frame.metadata.frame_id,
-                        (aux_now * 1e9) as u64,
-                        noo_aux::boot_ns(),
-                    )?,
-                )?;
-            }
+                (aux, next, out, (aux_now * 1e9) as u64, noo_aux::boot_ns())
+            });
             let config = if (publication.desire.frame + 1).is_multiple_of(100) {
                 Some(parameters::desire_config(&params)?)
             } else {
@@ -515,13 +508,8 @@ pub fn run(
                     // to the end; turn timing is the recognizer's line and TMAP again.
                     stop_line: bus::stop_line(
                         &subscribers.state,
-                        sources
-                            .calibration
-                            .get_rpy_calib()
-                            .ok()
-                            .filter(|rpy| rpy.len() == 3)
-                            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from)),
-                        f64::from(sources.car.get_v_ego()),
+                        rpy,
+                        v_ego,
                         process::monotonic(),
                     ),
                     radar: sources.radar,
@@ -541,7 +529,19 @@ pub fn run(
                 || config.clone().unwrap_or_default(),
                 |allowed| commands.read(allowed, process::monotonic()),
             )?;
-            let fresh = external.valid_at_publish();
+            let mut fresh = true;
+            if let Some((aux, next, mut out, mono_ns, boot_ns)) = pending_aux {
+                fresh = external.valid_at_publish();
+                out.valid &= calibration.seen() && fresh;
+                if out.valid {
+                    noo_aux_filter = next;
+                }
+                publishers.send(
+                    "nooAux",
+                    &noo_aux::message(aux, &out, frame.metadata.frame_id, mono_ns, boot_ns)?,
+                )?;
+            }
+            fresh = fresh && external.valid_at_publish();
             noo_aux_filter.lane_change(
                 match publication.desire.lane_change_state {
                     openpilot_desire::types::State::Off => 0,
