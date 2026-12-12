@@ -233,8 +233,9 @@ impl CarrotPlanner {
             lead_y_std: lead.map_or(f64::NAN, |lead| first(&lead.y_std)),
             lead_v_std: lead.map_or(f64::NAN, |lead| first(&lead.v_std)),
         };
-        self.traffic_stop_model_lead_offset =
-            self.matcher.update_frame(&observation, self.model_updated)?;
+        self.traffic_stop_model_lead_offset = self
+            .matcher
+            .update_frame(&observation, self.model_updated)?;
         if self.stopping() && stop < 300. {
             let soft = maximum(stop - 1., 0.);
             cruise = minimum(cruise, maximum(0., 2. * self.comfort_brake * soft).sqrt());

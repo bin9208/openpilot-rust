@@ -30,6 +30,30 @@ fn keeping_lane(desire: &[f64]) -> bool {
     })
 }
 
+// liveDelay includes laneless smoothing. The lane path has its own time
+// constant. The nominal actuator delay already excludes that filter.
+fn lane_timing(smooth: f64, setting: f64, live: f64, nominal: f64, meb: bool) -> (f64, f64) {
+    let tau = if smooth.is_finite() && smooth > 0. {
+        smooth * 0.01
+    } else {
+        0.
+    };
+    let delay = if setting.is_finite() && setting > 0. {
+        setting * 0.01
+    } else if !live.is_finite() || live < 0. {
+        if nominal.is_finite() {
+            maximum(nominal, 0.)
+        } else {
+            0.
+        }
+    } else if meb {
+        live
+    } else {
+        maximum(live - LANELESS_SMOOTH_S, 0.)
+    };
+    (delay, tau)
+}
+
 pub struct Command {
     pub enabled: bool,
     pub lateral: bool,
@@ -145,7 +169,9 @@ impl Controls {
     ) -> Result<Command, Error> {
         self.update_pose(input);
         let cs = &input.car;
-        let lateral_ready = self.lateral_startup.update(input.startup_inputs());
+        let startup = input.startup_inputs();
+        let lane = startup.lane;
+        let lateral_ready = self.lateral_startup.update(startup);
         let live = if lateral_ready {
             input.live
         } else {
@@ -213,46 +239,39 @@ impl Controls {
         let [accel, target, jerk] =
             self.longitudinal
                 .update(&self.config, params, longitudinal, input, limits)?;
-        self.lane_lines = input.lateral.lane_lines
+        let finite_target = input.model.desired_curvature.is_finite();
+        let model_current = input.model_checks && !input.model.jetlink_latched && finite_target;
+        let service = input.startup.services.lane;
+        let lane_ready = lane.use_lane_lines && model_current && lane.ready(service);
+        let requested = lane.use_lane_lines
             && input.carrot.turn_speed.abs() > f64::from(params.integer("UseLaneLineCurveSpeed")?);
-        let tau = params.float("LatSmoothSec")? * 0.01;
-        let delay = params.float("SteerActuatorDelay")? * 0.01;
-        // liveDelay runs from the laneless target to the car's response, so it
-        // includes the laneless filter; the lane path below has its own (tau).
-        let delay = if delay != 0. {
-            delay
-        } else if self.config.meb() {
-            input.delay
-        } else {
-            maximum(input.delay - LANELESS_SMOOTH_S, 0.)
-        };
-        let lag = || {
-            drive::lag_adjusted(
+        self.lane_lines = requested && lane_ready;
+        let meb = self.config.meb();
+        // (aim, smoothing time constant applied to it)
+        let (aim, filter) = if !lateral || !finite_target {
+            (self.curvature, None)
+        } else if lane_ready && (meb || requested) {
+            let (delay, tau) = lane_timing(
+                params.float("LatSmoothSec")?,
+                params.float("SteerActuatorDelay")?,
+                input.delay,
+                self.config.steer_delay,
+                meb,
+            );
+            let aim = drive::lag_adjusted(
                 cs.speed,
                 delay + tau,
                 Plan {
-                    psis: &input.lateral.psis,
-                    curvatures: &input.lateral.curvatures,
-                    distances: &input.lateral.distances,
+                    psis: lane.psis,
+                    curvatures: lane.curvatures,
+                    distances: lane.distances,
                 },
-            )
-        };
-        let model_current = input.model_checks && !input.model.jetlink_latched;
-        // (aim, smoothing time constant applied to it)
-        let (aim, filter) = if !lateral {
+            )?;
+            (aim, Some(tau))
+        } else if meb {
+            (input.model.desired_curvature, None)
+        } else if requested {
             (self.curvature, None)
-        } else if self.config.meb() {
-            if input.lateral.lane_lines && !input.lateral.curvatures.is_empty() {
-                (lag()?, Some(tau))
-            } else {
-                (input.model.desired_curvature, None)
-            }
-        } else if self.lane_lines {
-            if input.lateral.curvatures.is_empty() {
-                (self.curvature, None)
-            } else {
-                (lag()?, Some(tau))
-            }
         } else if !model_current {
             // Do not amplify a stale request or learn lane geometry from it.
             (input.model.desired_curvature, Some(LANELESS_SMOOTH_S))
@@ -326,7 +345,7 @@ impl Controls {
             Some(tau) => smooth(aim, self.desired, tau),
             None => aim,
         };
-        if !lateral || self.lane_lines || self.config.meb() || !model_current {
+        if !lateral || requested || meb || !model_current {
             self.centering = Centering::default();
             self.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
             self.pocket_hold = crate::pocket_hold::PocketHold::default();
@@ -405,7 +424,19 @@ impl Controls {
 
 #[cfg(test)]
 mod tests {
-    use super::keeping_lane;
+    use super::{keeping_lane, lane_timing};
+
+    #[test]
+    fn lane_timing_uses_actuator_units_and_ignores_bad_overrides() {
+        let live = 0.25;
+        let nominal = 0.16;
+        assert_eq!(lane_timing(15., 30., live, nominal, false), (0.3, 0.15));
+        assert_eq!(lane_timing(0., 0., live, nominal, true), (0.25, 0.));
+        let normal = lane_timing(0., f64::NAN, live, nominal, false);
+        assert_eq!(normal, (0.15, 0.));
+        let missing = lane_timing(f64::INFINITY, -2., f64::NAN, nominal, false);
+        assert_eq!(missing, (nominal, 0.));
+    }
 
     #[test]
     fn lane_corrections_require_a_complete_quiet_maneuver_prediction() {
