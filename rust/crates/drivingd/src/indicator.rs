@@ -129,13 +129,15 @@ fn yaw_rate(state: &State, now: f64) -> Result<Option<f64>, Error> {
     let angular = pose.get_angular_velocity_device()?;
     let stamp = reader.get_log_mono_time();
     let rate = f64::from(angular.get_z());
-    Ok((pose_age_ns(now, stamp).is_some_and(|age| age < 200_000_000)
-        && pose.get_inputs_o_k()
-        && pose.get_sensors_o_k()
-        && pose.get_posenet_o_k()
-        && angular.get_valid()
-        && rate.is_finite())
-    .then_some(rate))
+    Ok(
+        (pose_age_ns(now, stamp).is_some_and(|age| age < 200_000_000)
+            && pose.get_inputs_o_k()
+            && pose.get_sensors_o_k()
+            && pose.get_posenet_o_k()
+            && angular.get_valid()
+            && rate.is_finite())
+        .then_some(rate),
+    )
 }
 
 /// carrot `turn_signal_context` (Tesla only): whether a stopped turn may

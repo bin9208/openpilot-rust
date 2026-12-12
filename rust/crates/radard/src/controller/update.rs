@@ -54,7 +54,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
     ) -> Result<[Vec<Lead>; 3], Error> {
         let protected: HashSet<_> = estimates
             .iter()
-            .map(|estimate| (estimate.point.source.as_str(), estimate.point.track_id))
+            .map(|e| (e.point.source.as_str(), e.point.track_id))
             .collect();
         let visible = scope::visible_scoped(scoped, None, |point| {
             !protected.is_empty() && protected.contains(&(point.source.as_str(), point.track_id))

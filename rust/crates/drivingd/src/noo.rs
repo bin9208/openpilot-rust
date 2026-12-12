@@ -141,9 +141,9 @@ fn interp(x: f64, xs: &[f64], points: &[(f64, f64)]) -> (f64, f64) {
 /// in the frame of the projection point and the route direction there (5 m
 /// either side), x ahead / y right. `None` off the line.
 pub fn route_points(route: &Route) -> Option<[[f64; 2]; 8]> {
-    let valid = |lat: f64, lon: f64| {
+    fn valid(lat: f64, lon: f64) -> bool {
         (-90. ..=90.).contains(&lat) && (-180. ..=180.).contains(&lon)
-    };
+    }
     if route.polyline.len() < 2 || !valid(route.latitude, route.longitude) {
         return None;
     }

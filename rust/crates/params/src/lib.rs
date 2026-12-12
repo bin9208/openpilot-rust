@@ -197,7 +197,7 @@ impl Params {
         {
             // Replacing the namespace symlink can preserve the directory mtime.
             let stamp = fs::metadata(&self.directory)
-                .map(|meta| (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+                .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
                 .ok();
             if stamp.is_none() || stamp != cache.directory {
                 cache.values.clear();
@@ -387,10 +387,8 @@ mod cache_tests {
             assert_eq!(bytes.as_deref(), Some(raw.as_bytes()));
             assert_eq!(params.get_bool("IsOnroad").unwrap(), raw == "1");
         }
-        assert!(matches!(
-            params.get_bool("../IsOnroad"),
-            Err(Error::UnknownKey(_))
-        ));
+        let invalid = params.get_bool("../IsOnroad");
+        assert!(matches!(invalid, Err(Error::UnknownKey(_))));
     }
 
     #[test]
