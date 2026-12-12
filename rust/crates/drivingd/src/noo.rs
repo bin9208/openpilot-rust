@@ -308,14 +308,14 @@ fn navi_input(
         && vehicle.get_latitude().abs() > 1.
         && route.get_meta()?.get_present()
         && polyline.len() >= 2)
-    .then(|| Route {
-        latitude: vehicle.get_latitude(),
-        longitude: vehicle.get_longitude(),
-        polyline: polyline
-            .iter()
-            .map(|point| (point.get_latitude(), point.get_longitude()))
-            .collect(),
-    });
+        .then(|| Route {
+            latitude: vehicle.get_latitude(),
+            longitude: vehicle.get_longitude(),
+            polyline: polyline
+                .iter()
+                .map(|point| (point.get_latitude(), point.get_longitude()))
+                .collect(),
+        });
     let guidance = |g: carrot_navi_state::guidance::Reader<'_>| -> Result<Option<Guidance>, Error> {
         let meta = g.get_meta()?;
         // TMAP retains an unchanged turn at a stop. Only reject future receipts here.
@@ -397,7 +397,8 @@ fn parse_items(
         return None;
     }
     let field = |key: &str| {
-        lane?.get(key)
+        lane?
+            .get(key)
             .and_then(serde_json::Value::as_i64)
             .and_then(|v| i8::try_from(v).ok())
     };
