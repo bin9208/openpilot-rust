@@ -104,7 +104,15 @@ impl NooSignalStop {
         // The light and the stop line, once per new sample.
         let sample = cs.sample;
         let recent = sample > 0 && sample <= now && now - sample <= MAX_AGE_NS;
-        let fresh = cs.valid && speed_valid && recent;
+        let vehicle_ready = cs.drive
+            && cs.can_valid
+            && !cs.sensors_invalid
+            && !cs.door_open
+            && !cs.seatbelt_unlatched
+            && !cs.parking_brake
+            && !cs.acc_faulted
+            && !cs.esp_disabled;
+        let fresh = cs.valid && speed_valid && recent && vehicle_ready;
         // Count observations, not elapsed time across a camera outage. A repeated
         // read of the same fresh sample neither advances nor breaks a streak.
         let gap = sample.checked_sub(self.last_sample);
@@ -167,21 +175,11 @@ impl NooSignalStop {
         }
         if !engaged {
             self.released = None;
+        }
+        if !engaged || !control_active || !vehicle_ready {
+            // Reacquire the light after control returns. A gas release survives.
             self.red_count = 0;
             self.green_count = 0;
-        }
-        if !engaged
-            || !control_active
-            || !cs.drive
-            || !cs.can_valid
-            || cs.sensors_invalid
-            || cs.door_open
-            || cs.seatbelt_unlatched
-            || cs.parking_brake
-            || cs.acc_faulted
-            || cs.esp_disabled
-        {
-            // Off (a new engagement starts clean; a gas release is kept).
             self.active = false;
             return idle(if self.released.is_some() {
                 "driver_released"
@@ -399,6 +397,21 @@ mod tests {
         let car = drive.car(RED, false);
         assert!(!drive.stop.update(&car, drive.now, false, false).active);
         assert_eq!(drive.run(2, RED, false).reason, "confirming");
+    }
+
+    #[test]
+    fn invalid_vehicle_state_or_inactive_control_breaks_a_red_streak() {
+        for (can_valid, control_active) in [(false, true), (true, false)] {
+            let mut drive = Drive::new(0., 2.5);
+            assert!(!drive.run(4, RED, false).active);
+            drive.now += FRAME;
+            let mut car = drive.car(RED, false);
+            car.can_valid = can_valid;
+            let off = drive.stop.update(&car, drive.now, true, control_active);
+            assert!(!off.active);
+            assert_eq!(drive.run(1, RED, false).reason, "confirming");
+            assert!(drive.run(4, RED, false).hold);
+        }
     }
 
     #[test]

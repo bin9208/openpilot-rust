@@ -184,7 +184,7 @@ impl Filter {
     pub fn lane_change(&mut self, state: u8, direction: u8) {
         match state {
             2 if matches!(direction, 1 | 2) => self.changing = direction,
-            3 if self.changing != 0 => {
+            3 if self.changing != 0 && self.changing == direction => {
                 let step: i8 = if self.changing == 1 { -1 } else { 1 };
                 self.lane_changes = self.lane_changes.saturating_add(i16::from(step));
                 if self.lane > 0 {
@@ -200,8 +200,7 @@ impl Filter {
                 self.changed_at = self.last_now;
                 self.anchor_since = [None; 2];
             }
-            0 => self.changing = 0,
-            _ => {}
+            _ => self.changing = 0,
         }
     }
 
@@ -300,6 +299,7 @@ impl Filter {
                 ..Output::default()
             };
         }
+        let new_frame = self.last_now != Some(now);
         let dt = self.last_now.map_or(0., |last| now - last);
         self.last_now = Some(now);
         let v = v_ego.max(0.);
@@ -312,6 +312,12 @@ impl Filter {
             self.line_probs = None;
             self.line_block = [false; 2];
             self.anchor_since = [None; 2];
+            self.changing = 0;
+            if dt < 0. {
+                self.changed_at = None;
+                self.lane = 0;
+                self.lane_source = 0;
+            }
         }
         let step = v * dt.clamp(0., 0.2);
         if let Some(d) = self.stop_m.as_mut() {
@@ -331,7 +337,8 @@ impl Filter {
         let stop_prob = sigmoid(aux[6]);
         let stop_model_m = aux[7] * 50.;
         let seen = f64::from(stop_model_m);
-        if stop_prob >= 0.5
+        if new_frame
+            && stop_prob >= 0.5
             && seen.is_finite()
             && (STOP_RANGE_M[0]..STOP_RANGE_M[1]).contains(&seen)
         {
@@ -367,7 +374,9 @@ impl Filter {
             self.arrow_at = Some(now);
         }
         let arrow = self.arrow_at.is_some_and(|t| now - t <= LIGHT_HOLD_S);
-        let turn = if now - self.turn_at <= TURN_MAX_AGE_S && turn_here(self.turn_m, self.stop_m) {
+        let turn = if (0. ..=TURN_MAX_AGE_S).contains(&(now - self.turn_at))
+            && turn_here(self.turn_m, self.stop_m)
+        {
             self.turn
         } else {
             0
@@ -750,6 +759,40 @@ mod tests {
         let mut f = Filter::default();
         let (out, _) = hold(&mut f, &lines(&[1, 2]), 60, 0.);
         assert_eq!(out.lane, 0);
+    }
+
+    #[test]
+    fn duplicate_sightings_and_future_guidance_do_not_advance_the_filter() {
+        let mut f = Filter::default();
+        f.set_turn((1, 30.), 2.);
+        let frame = aux(RED, false, Some(30.));
+        for _ in 0..3 {
+            let out = f.update(&frame, 0., 1.);
+            assert_eq!(out.light, RED);
+            assert!(out.stop_m.is_none());
+        }
+        assert!(f.update(&frame, 0., 1.05).stop_m.is_none());
+        assert!(f.update(&frame, 0., 1.10).stop_m.is_some());
+    }
+
+    #[test]
+    fn finishing_after_a_direction_change_or_gap_does_not_move_the_lane() {
+        let mut f = Filter {
+            lane: 2,
+            ..Filter::default()
+        };
+        let frame = aux(NONE, false, None);
+        f.update(&frame, 0., 1.);
+        f.lane_change(2, 1);
+        f.lane_change(3, 2);
+        f.lane_change(3, 1);
+        assert_eq!((f.lane, f.lane_changes), (2, 0));
+        f.lane_change(2, 2);
+        f.update(&frame, 0., 2.);
+        f.lane_change(3, 2);
+        assert_eq!((f.lane, f.lane_changes), (2, 0));
+        let out = f.update(&frame, 0., 0.5);
+        assert_eq!((out.lane, out.lane_source), (0, 0));
     }
 
     #[test]
