@@ -91,9 +91,16 @@ impl Planner {
                 .observe(&radar, radar_topic.log_mono_time, radar_valid);
         }
         let model_topic = state.topic("modelV2")?;
-        let model_ready = current_sample(model_topic, now_ns);
-        if !model_ready {
+        let model_ns = model_topic.log_mono_time;
+        let previous = self.last_lateral_ns;
+        let model_ready = model_ns >= previous && current_sample(model_topic, now_ns);
+        let lateral_due = model_ready && model_topic.updated && model_ns > previous;
+        let gap = lateral_due
+            && previous != 0
+            && !current_stamp(previous, model_ns, model_topic.service.frequency);
+        if !model_ready || gap {
             self.carrot.interrupt_model();
+            self.lateral.interrupt_model();
         }
         let live = state.topic("liveTracks")?;
         // A delayed frame can have a recent receive time and an old source stamp.
@@ -144,8 +151,9 @@ impl Planner {
         } else {
             None
         };
-        if model_topic.updated && model_ready {
+        if lateral_due {
             let [age, elapsed] = self.lateral_step(&views, decoded, parameters, clock, output)?;
+            self.last_lateral_ns = model_ns;
             tick.timings
                 .push(("model_age_at_lateral_ms".into(), Number::Float(age)));
             tick.timings

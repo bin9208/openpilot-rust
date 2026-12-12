@@ -102,7 +102,8 @@ impl Planner {
             &self.carrot,
             Metadata {
                 now_ns: clock.message_time()?,
-                valid: model_topic.valid
+                valid: self.longitudinal.mpc.solution_status == 0
+                    && model_topic.valid
                     && model_topic.alive
                     && state.all_checks(&["carState", "controlsState", "selfdriveState"])?,
                 model_ns: model_topic.log_mono_time,

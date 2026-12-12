@@ -41,7 +41,7 @@ impl Planner {
             &mut || clock.monotonic(),
         )?;
         if warning {
-            output.warning("Lateral mpc - nan: True".into())?;
+            output.warning("Lateral MPC reset after an invalid solution".into())?;
         }
         let bytes = publication::lateral(
             &self.lateral,
