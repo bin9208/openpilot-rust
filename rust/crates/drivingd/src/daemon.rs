@@ -542,15 +542,17 @@ pub fn run(
                 )?;
             }
             fresh = fresh && external.valid_at_publish();
-            noo_aux_filter.lane_change(
-                match publication.desire.lane_change_state {
-                    openpilot_desire::types::State::Off => 0,
-                    openpilot_desire::types::State::PreLaneChange => 1,
-                    openpilot_desire::types::State::Starting => 2,
-                    openpilot_desire::types::State::Finishing => 3,
-                },
-                publication.desire.lane_change_direction,
-            );
+            if fresh && calibration.seen() {
+                noo_aux_filter.lane_change(
+                    match publication.desire.lane_change_state {
+                        openpilot_desire::types::State::Off => 0,
+                        openpilot_desire::types::State::PreLaneChange => 1,
+                        openpilot_desire::types::State::Starting => 2,
+                        openpilot_desire::types::State::Finishing => 3,
+                    },
+                    publication.desire.lane_change_direction,
+                );
+            }
             jetlink::persist(&params, &mut external_stored, &external.status)?;
             jetlink::publication(&mut messages, &external.status, fresh)?;
             publishers.send(

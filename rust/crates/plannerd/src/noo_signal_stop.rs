@@ -33,6 +33,13 @@ const RED: u8 = 1;
 const GREEN: u8 = 2;
 const YELLOW: u8 = 3;
 
+/// A route-adjusted green for a left turn also needs a current arrow.
+/// The auxiliary filter can retain both the colour and the arrow for 0.5 s.
+pub(crate) fn held_light(light: u8, raw: u8, turn: i8, arrow: f32) -> bool {
+    !matches!(raw, RED | GREEN | YELLOW)
+        || (turn == -1 && light == GREEN && !(0.5..=1.).contains(&arrow))
+}
+
 fn idle(reason: &str) -> Decision {
     Decision {
         reason: reason.into(),
@@ -52,6 +59,7 @@ pub struct NooSignalStop {
     green_since: u64,
     green_count: u32,
     last_light: u64,
+    last_observed: u64,
     /// The latest stop line, dead-reckoned to `now` (NaN when none).
     line: f64,
     /// Released by the gas: metres still to drive before a red is taken again.
@@ -61,7 +69,7 @@ pub struct NooSignalStop {
 impl NooSignalStop {
     fn green_confirmed(&self) -> bool {
         self.green_count >= GREEN_CONFIRM_FRAMES
-            && self.last_sample.saturating_sub(self.green_since) >= GREEN_CONFIRM_NS
+            && self.last_observed.saturating_sub(self.green_since) >= GREEN_CONFIRM_NS
     }
 
     fn release(&mut self, extra_m: f64) {
@@ -100,7 +108,10 @@ impl NooSignalStop {
         // Count observations, not elapsed time across a camera outage. A repeated
         // read of the same fresh sample neither advances nor breaks a streak.
         let gap = sample.checked_sub(self.last_sample);
-        if !fresh || gap.is_none_or(|elapsed| elapsed > MAX_AGE_NS) {
+        if !fresh
+            || gap.is_none_or(|elapsed| elapsed > MAX_AGE_NS)
+            || sample.saturating_sub(self.last_observed) > MAX_AGE_NS
+        {
             self.red_count = 0;
             self.green_count = 0;
         }
@@ -113,7 +124,7 @@ impl NooSignalStop {
                 f64::NAN
             };
             match cs.light {
-                RED => {
+                RED if !cs.light_held => {
                     if self.red_count == 0 {
                         self.red_since = sample;
                     }
@@ -121,13 +132,16 @@ impl NooSignalStop {
                     self.last_red = sample;
                     self.green_count = 0;
                 }
-                GREEN => {
+                GREEN if !cs.light_held => {
                     if self.green_count == 0 {
                         self.green_since = sample;
                     }
                     self.green_count = self.green_count.saturating_add(1);
                     self.red_count = 0;
                 }
+                // Bridge a short dropout without counting another observation.
+                RED => self.green_count = 0,
+                GREEN => self.red_count = 0,
                 _ => {
                     self.red_count = 0;
                     self.green_count = 0;
@@ -135,6 +149,9 @@ impl NooSignalStop {
             }
             if matches!(cs.light, RED | GREEN | YELLOW) {
                 self.last_light = sample;
+                if !cs.light_held {
+                    self.last_observed = sample;
+                }
             }
             if self.active && self.line.is_finite() {
                 self.distance = self.line;
@@ -318,6 +335,38 @@ mod tests {
         );
         let d = drive.run(12, GREEN, false);
         assert_eq!((d.active, d.reason.as_str()), (false, "idle"));
+    }
+
+    #[test]
+    fn held_colour_and_arrow_are_distinct_from_new_detections() {
+        assert!(held_light(RED, 0, 0, 0.));
+        assert!(held_light(GREEN, RED, -1, 0.4));
+        assert!(held_light(GREEN, GREEN, -1, f32::NAN));
+        assert!(!held_light(GREEN, RED, -1, 0.5));
+        assert!(!held_light(RED, GREEN, -1, 0.));
+        assert!(!held_light(GREEN, GREEN, 0, 0.));
+    }
+
+    #[test]
+    fn held_frames_cannot_supply_the_missing_count_or_green_duration() {
+        let mut drive = Drive::new(0., 2.5);
+        drive.run(1, RED, false);
+        for _ in 0..5 {
+            drive.now += FRAME;
+            let mut car = drive.car(RED, false);
+            car.light_held = true;
+            assert!(!drive.stop.update(&car, drive.now, true, true).active);
+        }
+        assert!(!drive.run(2, RED, false).active);
+        assert!(drive.run(1, RED, false).hold);
+        assert!(drive.run(3, GREEN, false).hold);
+        for _ in 0..8 {
+            drive.now += FRAME;
+            let mut car = drive.car(GREEN, false);
+            car.light_held = true;
+            assert!(drive.stop.update(&car, drive.now, true, true).hold);
+        }
+        assert_eq!(drive.run(1, GREEN, false).reason, "green_released");
     }
 
     #[test]

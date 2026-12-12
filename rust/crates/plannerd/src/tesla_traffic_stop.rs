@@ -28,6 +28,8 @@ pub struct Car {
     pub stop_line_distance: f64,
     /// 1 red, 2 green, 3 yellow, 0 unknown.
     pub light: u8,
+    /// NOO can retain a colour or arrow across a missed detection.
+    pub light_held: bool,
     pub status: String,
 }
 
@@ -139,7 +141,8 @@ impl TeslaTrafficStop {
         if sample < self.last_sample {
             valid = false;
         }
-        if sample > self.last_sample {
+        // A bad future timestamp must not fence off subsequent CAN samples.
+        if sample > self.last_sample && sample <= now {
             self.last_sample = sample;
             if valid && self.fault.is_empty() {
                 let distance = cs.stop_line_distance - speed * ((now - sample) as f64 / 1e9);
@@ -163,7 +166,7 @@ impl TeslaTrafficStop {
                         self.pending_count = 0;
                     }
                     self.pending_color = color;
-                    self.pending_count += 1;
+                    self.pending_count = self.pending_count.saturating_add(1);
                     self.pending_distance = distance;
                     self.pending_now = now;
                     self.pending_sample = sample;
@@ -284,6 +287,19 @@ mod tests {
         }
         assert!(!decision.active);
         assert!(released);
+    }
+
+    #[test]
+    fn a_future_timestamp_does_not_lock_out_new_can_samples() {
+        let mut stop = TeslaTrafficStop::default();
+        let mut now = 1_000_000_000;
+        let future = car(u64::MAX, 50., 1, 10.);
+        assert!(!stop.update(&future, now, true, true).active);
+        for i in 1..=3 {
+            now += 100_000_000;
+            let cs = car(now, 50. - f64::from(i), 1, 10.);
+            assert_eq!(stop.update(&cs, now, true, true).active, i == 3);
+        }
     }
 
     #[test]
