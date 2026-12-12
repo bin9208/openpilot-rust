@@ -21,7 +21,7 @@ pub const CD210: Model = Model {
 };
 
 /// Param value -> model. Values not listed select CD210.
-pub const MODELS: [Model; 3] = [
+pub const MODELS: [Model; 4] = [
     CD210,
     // carrot-wip 1a307a02e, ONNX 350a47ea…: recurrent state inside the graph.
     Model {
@@ -36,10 +36,19 @@ pub const MODELS: [Model; 3] = [
         name: "POPv2",
         directory: "driving-models-popv2",
     },
+    // commaai b9994c7c9 "North Dakota Model" (2024-04): the 2024 supercombo
+    // wrapped in the recurrent contract (wrap_legacy_supercombo.py).
+    Model {
+        id: "nd",
+        name: "North Dakota",
+        directory: "driving-models-nd",
+    },
 ];
 
 /// POPv2's policy checkpoint, as it appears in the combined model metadata.
 const POPV2_POLICY: &str = "05a58a51-e0e3-4e9b-8e27-e644685f2c50";
+/// North Dakota's policy checkpoint, in the wrapped model's metadata.
+const NORTH_DAKOTA_POLICY: &str = "86d23b15-5c26-464d-9fb5-e857f025462c";
 
 #[must_use]
 pub fn selected(value: i32) -> &'static Model {
@@ -52,19 +61,18 @@ pub fn selected(value: i32) -> &'static Model {
 /// The model a loaded bundle actually runs, from its contract and checkpoint.
 #[must_use]
 pub fn identify(bundle: &Bundle) -> &'static Model {
-    if bundle
+    let checkpoint = &bundle.descriptor.metadata.model_checkpoint;
+    // Checked first: North Dakota also has Cheddar's recurrent state inputs.
+    if checkpoint.contains(NORTH_DAKOTA_POLICY) {
+        &MODELS[3]
+    } else if bundle
         .descriptor
         .inputs
         .iter()
         .any(|input| input.name == "state_img_q")
     {
         &MODELS[1]
-    } else if bundle
-        .descriptor
-        .metadata
-        .model_checkpoint
-        .contains(POPV2_POLICY)
-    {
+    } else if checkpoint.contains(POPV2_POLICY) {
         &MODELS[2]
     } else {
         &MODELS[0]
@@ -80,6 +88,7 @@ mod tests {
         assert_eq!(selected(0).id, "cd210");
         assert_eq!(selected(1).id, "cheddar");
         assert_eq!(selected(2).id, "popv2");
+        assert_eq!(selected(3).id, "nd");
         assert_eq!(selected(7).id, "cd210");
         assert_eq!(selected(-1).id, "cd210");
         assert_eq!(MODELS[0].directory, "driving-models");
