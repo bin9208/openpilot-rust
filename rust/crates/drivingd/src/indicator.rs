@@ -108,7 +108,16 @@ fn boottime_ns() -> u64 {
         .saturating_add(now.tv_nsec as u64)
 }
 
-fn yaw_rate(state: &State, now: f64, boot: u64) -> Result<Option<f64>, Error> {
+// locationd stamps livePose with CLOCK_MONOTONIC. CLOCK_BOOTTIME also
+// includes suspend time and is only used for the vehicle-side signals below.
+fn pose_age_ns(now: f64, stamp: u64) -> Option<u64> {
+    if stamp == 0 || !now.is_finite() || now < 0. {
+        return None;
+    }
+    ((now * 1e9).round() as u64).checked_sub(stamp)
+}
+
+fn yaw_rate(state: &State, now: f64) -> Result<Option<f64>, Error> {
     if !fresh(state, "livePose", now, 0.2)? {
         return Ok(None);
     }
@@ -120,9 +129,7 @@ fn yaw_rate(state: &State, now: f64, boot: u64) -> Result<Option<f64>, Error> {
     let angular = pose.get_angular_velocity_device()?;
     let stamp = reader.get_log_mono_time();
     let rate = f64::from(angular.get_z());
-    Ok((0 < stamp
-        && stamp <= boot
-        && boot - stamp < 200_000_000
+    Ok((pose_age_ns(now, stamp).is_some_and(|age| age < 200_000_000)
         && pose.get_inputs_o_k()
         && pose.get_sensors_o_k()
         && pose.get_posenet_o_k()
@@ -137,7 +144,6 @@ fn turn_signal_context(
     state: &State,
     car: openpilot_cereal::car_capnp::car_state::Reader<'_>,
     now: f64,
-    boot: u64,
     always_lateral: bool,
 ) -> Result<(bool, Option<(u64, f64)>), Error> {
     let heading = if fresh(state, "livePose", now, 0.35)? {
@@ -148,9 +154,7 @@ fn turn_signal_context(
                 let pose = pose?;
                 let o = pose.get_orientation_n_e_d()?;
                 let z = f64::from(o.get_z());
-                (0 < stamp
-                    && stamp <= boot
-                    && boot - stamp <= 350_000_000
+                (pose_age_ns(now, stamp).is_some_and(|age| age <= 350_000_000)
                     && pose.get_inputs_o_k()
                     && pose.get_sensors_o_k()
                     && pose.get_posenet_o_k()
@@ -197,7 +201,7 @@ pub fn inputs(
             Some(car) => {
                 let always = !control.get_lat_active()
                     && params.get("AlwaysLateral")?.is_some_and(|v| v == b"1");
-                let (allowed, pose) = turn_signal_context(state, car, now, boot, always)?;
+                let (allowed, pose) = turn_signal_context(state, car, now, always)?;
                 (allowed && valid, pose)
             }
             None => (false, None),
@@ -217,7 +221,7 @@ pub fn inputs(
         now,
         valid,
         curvature: Some(f64::from(control.get_actuators()?.get_curvature())),
-        yaw_rate: yaw_rate(state, now, boot)?,
+        yaw_rate: yaw_rate(state, now)?,
         feedback: helper
             .model_indicator
             .active
@@ -251,6 +255,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pose_age_uses_the_monotonic_publication_clock() {
+        assert_eq!(pose_age_ns(2.1, 2_000_000_000), Some(100_000_000));
+        assert_eq!(pose_age_ns(2., 2_000_000_001), None);
+        assert_eq!(pose_age_ns(0.01, 0), None);
+        assert_eq!(pose_age_ns(f64::NAN, 1), None);
+    }
+
+    #[test]
     fn yaw_requires_both_a_current_sample_and_a_finite_measurement() -> Result<(), Error> {
         for (stamp, rate, expected) in [
             (1_000_000_000, 0.125, Some(0.125)),
@@ -272,7 +284,7 @@ mod tests {
             angular.set_z(rate);
             let mut state = State::new(&["livePose"], Default::default())?;
             state.update(1., &[capnp::serialize::write_message_to_words(&message)])?;
-            assert_eq!(yaw_rate(&state, 1., 1_000_000_000)?, expected);
+            assert_eq!(yaw_rate(&state, 1.)?, expected);
         }
         Ok(())
     }
