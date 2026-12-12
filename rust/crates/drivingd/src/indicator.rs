@@ -108,7 +108,7 @@ fn boottime_ns() -> u64 {
         .saturating_add(now.tv_nsec as u64)
 }
 
-fn yaw_rate(state: &State, now: f64) -> Result<Option<f64>, Error> {
+fn yaw_rate(state: &State, now: f64, boot: u64) -> Result<Option<f64>, Error> {
     if !fresh(state, "livePose", now, 0.2)? {
         return Ok(None);
     }
@@ -118,13 +118,17 @@ fn yaw_rate(state: &State, now: f64) -> Result<Option<f64>, Error> {
     };
     let pose = pose?;
     let angular = pose.get_angular_velocity_device()?;
-    let age = boottime_ns().saturating_sub(reader.get_log_mono_time());
-    Ok((pose.get_inputs_o_k()
+    let stamp = reader.get_log_mono_time();
+    let rate = f64::from(angular.get_z());
+    Ok((0 < stamp
+        && stamp <= boot
+        && boot - stamp < 200_000_000
+        && pose.get_inputs_o_k()
         && pose.get_sensors_o_k()
-        && age < 200_000_000
         && pose.get_posenet_o_k()
-        && angular.get_valid())
-    .then(|| f64::from(angular.get_z())))
+        && angular.get_valid()
+        && rate.is_finite())
+    .then_some(rate))
 }
 
 /// carrot `turn_signal_context` (Tesla only): whether a stopped turn may
@@ -213,7 +217,7 @@ pub fn inputs(
         now,
         valid,
         curvature: Some(f64::from(control.get_actuators()?.get_curvature())),
-        yaw_rate: yaw_rate(state, now)?,
+        yaw_rate: yaw_rate(state, now, boot)?,
         feedback: helper
             .model_indicator
             .active
@@ -240,4 +244,36 @@ pub fn inputs(
         turn_pose,
         boot: boot as f64 / 1e9,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaw_requires_both_a_current_sample_and_a_finite_measurement() -> Result<(), Error> {
+        for (stamp, rate, expected) in [
+            (1_000_000_000, 0.125, Some(0.125)),
+            (800_000_001, 0.125, Some(0.125)),
+            (800_000_000, 0.125, None),
+            (1_000_000_001, 0.125, None),
+            (1_000_000_000, f32::NAN, None),
+        ] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut root = message.init_root::<event::Builder>();
+            root.set_log_mono_time(stamp);
+            root.set_valid(true);
+            let mut pose = root.init_live_pose();
+            pose.set_inputs_o_k(true);
+            pose.set_sensors_o_k(true);
+            pose.set_posenet_o_k(true);
+            let mut angular = pose.init_angular_velocity_device();
+            angular.set_valid(true);
+            angular.set_z(rate);
+            let mut state = State::new(&["livePose"], Default::default())?;
+            state.update(1., &[capnp::serialize::write_message_to_words(&message)])?;
+            assert_eq!(yaw_rate(&state, 1., 1_000_000_000)?, expected);
+        }
+        Ok(())
+    }
 }
