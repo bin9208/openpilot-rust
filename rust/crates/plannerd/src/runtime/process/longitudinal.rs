@@ -19,6 +19,7 @@ impl Planner {
         &mut self,
         views: &Views<'_>,
         radar: &Radar,
+        radar_valid: bool,
         trigger: PlanningTrigger,
         parameters: &mut impl Parameters,
         clock: &impl Clock,
@@ -45,7 +46,7 @@ impl Planner {
                     ego_speed: f64::from(views.car()?.get_v_ego()),
                     radar_mono_ns: radar_topic.log_mono_time,
                     live_mono_ns: live.log_mono_time,
-                    radar_valid: radar_topic.valid && radar_topic.alive,
+                    radar_valid,
                     live_valid: live.valid && live.alive,
                 },
             )?)
@@ -54,8 +55,8 @@ impl Planner {
         };
         let fast_seconds = fast_started.map_or(0., |start| clock.monotonic() - start);
         let selected = fast.as_ref().map_or(radar, |fast| &fast.radar_state);
-        let use_live_time = fast.as_ref().is_some_and(|fast| fast.lead_mask != 0);
-        let stopping = self.stopping.update(
+        let live_mask = fast.as_ref().map_or(0, |fast| fast.lead_mask);
+        let stopping = self.stopping.update_with_live(
             selected,
             StopInput {
                 stopping: self.config.longitudinal.longitudinal_control
@@ -64,14 +65,13 @@ impl Planner {
                     && self.carrot.mode == PlannerMode::Acc
                     && !views.car()?.get_gas_pressed(),
                 speed: f64::from(views.car()?.get_v_ego()),
-                mono_time_ns: if use_live_time {
-                    live.log_mono_time
-                } else {
-                    radar_topic.log_mono_time
-                },
-                valid: views.available(&["radarState", "carState"])?
+                mono_time_ns: radar_topic.log_mono_time,
+                valid: radar_valid
+                    && views.available(&["carState", "controlsState"])?
                     && (!use_live || (live.valid && live.alive)),
             },
+            live.log_mono_time,
+            live_mask,
         )?;
         let decoded = Decoded::read(views)?;
         let input = decoded.longitudinal(views, &stopping)?;
@@ -108,7 +108,7 @@ impl Planner {
                 live_ns: if live.seen { live.log_mono_time } else { 0 },
                 planner_seconds,
                 fast_seconds,
-                fast_mask: fast.as_ref().map_or(0, |fast| fast.lead_mask),
+                fast_mask: live_mask,
                 fast_id: fast.as_ref().map_or(-1, |fast| fast.lead_one_track_id),
                 trigger,
                 fast_reason: fast

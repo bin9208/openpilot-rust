@@ -3,6 +3,7 @@ use crate::{platform::Clock, radar_decode, types::PlannerMode, Error};
 use openpilot_cereal::log_capnp::longitudinal_plan::PlanningTrigger;
 use openpilot_logging::{Fields, Number, Value};
 use openpilot_messaging::state::State;
+use std::time::Duration;
 mod lateral;
 mod longitudinal;
 
@@ -43,6 +44,12 @@ fn valid_stamp(stamp: u64, now: u64) -> bool {
     stamp != 0 && stamp <= now
 }
 
+const LIVE_MAX_AGE: Duration = Duration::from_millis(100);
+
+fn live_stamp_recent(stamp: u64, now: u64) -> bool {
+    valid_stamp(stamp, now) && Duration::from_nanos(now - stamp) <= LIVE_MAX_AGE
+}
+
 fn interval_ready(previous: u64, stamp: u64) -> bool {
     previous == 0 || stamp.saturating_sub(previous) >= 25_000_000
 }
@@ -70,7 +77,9 @@ impl Planner {
                 .observe(&radar, radar_topic.log_mono_time, radar_valid);
         }
         let live = state.topic("liveTracks")?;
-        let recent = live.fresh(now, 0.10) && valid_stamp(live.log_mono_time, now_ns);
+        // A delayed frame can have a recent receive time and an old source stamp.
+        let recent = live.fresh(now, LIVE_MAX_AGE.as_secs_f64())
+            && live_stamp_recent(live.log_mono_time, now_ns);
         let experimental = views.selfdrive()?.get_experimental_mode();
         let use_live = self.live_tracks
             && !experimental
@@ -101,8 +110,15 @@ impl Planner {
         // Both steps see the same immutable subscriber state. Never keep the
         // decoded trajectories beyond this tick, including on liveTracks ticks.
         let decoded = if run {
-            let (elapsed, decoded) =
-                self.longitudinal_step(&views, &radar, trigger, parameters, clock, output)?;
+            let (elapsed, decoded) = self.longitudinal_step(
+                &views,
+                &radar,
+                radar_valid,
+                trigger,
+                parameters,
+                clock,
+                output,
+            )?;
             self.last_longitudinal_ns = topic.log_mono_time;
             tick.timings
                 .push(("longitudinal_ms".into(), Number::Float(elapsed)));
@@ -124,6 +140,14 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_live_tracks_do_not_gain_a_new_lifetime_on_delivery() {
+        assert!(!live_stamp_recent(0, 10));
+        assert!(live_stamp_recent(1_000_000_000, 1_100_000_000));
+        assert!(!live_stamp_recent(1_000_000_000, 1_100_000_001));
+        assert!(!live_stamp_recent(1_000_000_001, 1_000_000_000));
+    }
 
     #[test]
     fn an_invalid_trigger_cannot_lock_out_following_plans() {

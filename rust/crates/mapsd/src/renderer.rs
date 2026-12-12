@@ -37,11 +37,11 @@ fn interpolate_width(zoom: f64, stops: &[f64]) -> f64 {
 
 /// (interior, casing) width stops per training road class.
 const STYLES: [(&[f64], &[f64]); 5] = [
-    (&[5., 0.75, 18., 32.], &[10., 1., 18., 2.]),            // motorway, trunk, primary
-    (&[5., 0.1, 18., 26.], &[10., 0.75, 18., 2.]),           // secondary, tertiary
+    (&[5., 0.75, 18., 32.], &[10., 1., 18., 2.]), // motorway, trunk, primary
+    (&[5., 0.1, 18., 26.], &[10., 0.75, 18., 2.]), // secondary, tertiary
     (&[12., 0.5, 14., 2., 18., 18.], &[12., 0.75, 20., 2.]), // streets
-    (&[14., 0.5, 18., 12.], &[12., 0.75, 20., 2.]),          // service, minor links
-    (&[14., 1., 18., 12.], &[12., 0.75, 20., 2.]),           // track
+    (&[14., 0.5, 18., 12.], &[12., 0.75, 20., 2.]), // service, minor links
+    (&[14., 1., 18., 12.], &[12., 0.75, 20., 2.]), // track
 ];
 
 fn road_style(road: &Road) -> Option<usize> {
