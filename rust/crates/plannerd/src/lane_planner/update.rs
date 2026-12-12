@@ -101,7 +101,11 @@ impl LanePlanner {
                 let b = self.right_y[index] - half_width;
                 times[count] = time;
                 centers[count] = if self.lane_width < 2.5 {
-                    if prefer_left { a } else { b }
+                    if prefer_left {
+                        a
+                    } else {
+                        b
+                    }
                 } else if left > 0.7 && right > 0.7 {
                     (a + b) / 2.
                 } else {

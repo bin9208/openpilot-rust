@@ -179,8 +179,39 @@ impl Params {
         self.read_cached(key, |value| value.map(<[u8]>::to_vec))
     }
 
-    // Only copy bytes when the caller needs an owned result. Keep this private:
-    // the conversion runs while the namespace cache is locked.
+    /// Read a control or planner setting, using T::default() for a missing
+    /// or unreadable file. Unknown keys remain errors. Run the caller's
+    /// parser after releasing the lock, including on the stack-backed path.
+    pub fn get_scalar_or_default<T: Default>(
+        &self,
+        key: &str,
+        parse: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, Error> {
+        enum Snapshot {
+            Inline(usize),
+            Owned(Vec<u8>),
+        }
+
+        let mut scratch = [0; 64];
+        let snapshot = self.read_cached(key, |value| {
+            let value = value?;
+            if let Some(out) = scratch.get_mut(..value.len()) {
+                out.copy_from_slice(value);
+                Some(Snapshot::Inline(value.len()))
+            } else {
+                Some(Snapshot::Owned(value.to_vec()))
+            }
+        });
+        match snapshot {
+            Ok(Some(Snapshot::Inline(len))) => Ok(parse(&scratch[..len])),
+            Ok(Some(Snapshot::Owned(bytes))) => Ok(parse(&bytes)),
+            Ok(None) | Err(Error::Io(_)) => Ok(T::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    // Keep this private. Only bounded internal conversions may run while
+    // the namespace cache is locked.
     fn read_cached<T>(
         &self,
         key: &str,
@@ -373,6 +404,31 @@ mod cache_tests {
         drop(first);
         drop(second);
         assert!(cache.upgrade().is_none());
+    }
+
+    #[test]
+    fn scalar_parser_runs_unlocked_and_never_sees_a_truncated_value() {
+        let root = tempfile::tempdir().unwrap();
+        let params = Params::open(root.path(), "d").unwrap();
+        let key = "LongTuningKpV";
+        let missing = params.get_scalar_or_default(key, |_| 1).unwrap();
+        assert_eq!(missing, 0);
+        for size in [0, 1, 63, 64, 65, 2048] {
+            let data = vec![b'3'; size];
+            params.put(key, &data).unwrap();
+            for _ in 0..2 {
+                let seen = params
+                    .get_scalar_or_default(key, |bytes| {
+                        assert!(params.cache.try_lock().is_ok());
+                        assert_eq!(bytes, data.as_slice());
+                        bytes.len() + 1
+                    })
+                    .unwrap();
+                assert_eq!(seen, size + 1);
+            }
+        }
+        let invalid = params.get_scalar_or_default("../LongTuningKpV", |_| 1);
+        assert!(matches!(invalid, Err(Error::UnknownKey(_))));
     }
 
     #[test]
