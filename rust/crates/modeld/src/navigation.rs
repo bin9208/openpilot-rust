@@ -75,7 +75,11 @@ mod tests {
     use super::*;
 
     fn m<'a>(distance: f32, kind: &'a str, modifier: &'a str) -> Maneuver<'a> {
-        Maneuver { distance, kind, modifier }
+        Maneuver {
+            distance,
+            kind,
+            modifier,
+        }
     }
 
     #[test]
@@ -88,12 +92,19 @@ mod tests {
         assert_eq!(valhalla_type("unknown", "left"), None);
         // depart/arrive (<= 6) are skipped; a passed maneuver too.
         let input = navigation_input(
-            [m(50., "depart", "left"), m(80., "turn", "right"), m(300., "turn", "left")],
+            [
+                m(50., "depart", "left"),
+                m(80., "turn", "right"),
+                m(300., "turn", "left"),
+            ],
             100.,
         );
         assert_eq!(input[15], 1.);
         assert_eq!(input[10], 0.);
         assert!((input[46] - 2.).abs() < 1e-6);
-        assert_eq!(navigation_input([m(f32::NAN, "turn", "left")], 0.), [0.; NAVIGATION_LEN]);
+        assert_eq!(
+            navigation_input([m(f32::NAN, "turn", "left")], 0.),
+            [0.; NAVIGATION_LEN]
+        );
     }
 }
