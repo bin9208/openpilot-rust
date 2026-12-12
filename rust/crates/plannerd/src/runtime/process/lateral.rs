@@ -7,6 +7,7 @@ impl Planner {
     pub(super) fn lateral_step(
         &mut self,
         views: &Views<'_>,
+        decoded: Option<Decoded>,
         parameters: &mut impl Parameters,
         clock: &impl Clock,
         output: &mut impl Output,
@@ -17,7 +18,10 @@ impl Planner {
         let model_age =
             (started - crate::number::timestamp_seconds(model_topic.log_mono_time)?) * 1000.;
         self.model_frame += 1;
-        let decoded = Decoded::read(views)?;
+        let decoded = match decoded {
+            Some(decoded) => decoded,
+            None => Decoded::read(views)?,
+        };
         let current = state.topic("carrotMan")?.fresh(started, 1.);
         let warning = self.lateral.update(
             lateral_planner::Input {

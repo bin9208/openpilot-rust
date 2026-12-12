@@ -23,7 +23,7 @@ impl Planner {
         parameters: &mut impl Parameters,
         clock: &impl Clock,
         output: &mut impl Output,
-    ) -> Result<f64, Error> {
+    ) -> Result<(f64, Decoded), Error> {
         let state = views.0;
         let radar_topic = state.topic("radarState")?;
         let model_topic = state.topic("modelV2")?;
@@ -121,6 +121,6 @@ impl Planner {
         if let Some(bytes) = publication::noo_stop(&self.longitudinal, clock.message_time()?)? {
             output.send("nooStop", &bytes)?;
         }
-        Ok((clock.monotonic() - started) * 1000.)
+        Ok(((clock.monotonic() - started) * 1000., decoded))
     }
 }

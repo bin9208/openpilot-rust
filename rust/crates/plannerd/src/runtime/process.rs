@@ -37,6 +37,16 @@ impl Tick {
     }
 }
 
+// All three producers stamp events with CLOCK_MONOTONIC. A future trigger
+// must never become the lower bound for every following planning cycle.
+fn valid_stamp(stamp: u64, now: u64) -> bool {
+    stamp != 0 && stamp <= now
+}
+
+fn interval_ready(previous: u64, stamp: u64) -> bool {
+    previous == 0 || stamp.saturating_sub(previous) >= 25_000_000
+}
+
 impl Planner {
     pub fn process(
         &mut self,
@@ -49,15 +59,18 @@ impl Planner {
         let radar_state = views.radar()?;
         let radar = radar_decode::radar(radar_state)?;
         let radar_topic = state.topic("radarState")?;
+        let now = clock.monotonic();
+        let now_ns = (now * 1e9).round() as u64;
         let radar_valid = radar_topic.valid
             && radar_topic.alive
+            && valid_stamp(radar_topic.log_mono_time, now_ns)
             && radar_decode::healthy(radar_state.get_radar_errors()?);
         if radar_topic.updated {
             self.fast
                 .observe(&radar, radar_topic.log_mono_time, radar_valid);
         }
         let live = state.topic("liveTracks")?;
-        let recent = live.fresh(clock.monotonic(), 0.10);
+        let recent = live.fresh(now, 0.10) && valid_stamp(live.log_mono_time, now_ns);
         let experimental = views.selfdrive()?.get_experimental_mode();
         let use_live = self.live_tracks
             && !experimental
@@ -67,18 +80,17 @@ impl Planner {
             && self.fast.lead_one_ready(&radar)
             && crate::fast_radar::selection_fresh(radar_topic.log_mono_time, live.log_mono_time)
             && radar_decode::healthy(views.tracks()?.get_errors()?);
-        let trigger_name = if use_live { "liveTracks" } else { "modelV2" };
+        let model_topic = state.topic("modelV2")?;
+        let model_ready = model_topic.seen && valid_stamp(model_topic.log_mono_time, now_ns);
+        let topic = if use_live { live } else { model_topic };
         let trigger = if use_live {
             PlanningTrigger::LiveTracks
         } else {
             PlanningTrigger::ModelV2
         };
-        let topic = state.topic(trigger_name)?;
-        let interval_ok = self.last_longitudinal_ns == 0
-            || i128::from(topic.log_mono_time) - i128::from(self.last_longitudinal_ns)
-                >= 25_000_000;
-        let model_topic = state.topic("modelV2")?;
-        let run = topic.updated && interval_ok && model_topic.seen;
+        let run = topic.updated
+            && model_ready
+            && interval_ready(self.last_longitudinal_ns, topic.log_mono_time);
         let mut tick = Tick {
             trigger,
             model_frame_id: views.model()?.get_frame_id(),
@@ -86,20 +98,51 @@ impl Planner {
             longitudinal_run: run,
             timings: Vec::new(),
         };
-        if run {
-            self.last_longitudinal_ns = topic.log_mono_time;
-            let elapsed =
+        // Both steps see the same immutable subscriber state. Never keep the
+        // decoded trajectories beyond this tick, including on liveTracks ticks.
+        let decoded = if run {
+            let (elapsed, decoded) =
                 self.longitudinal_step(&views, &radar, trigger, parameters, clock, output)?;
+            self.last_longitudinal_ns = topic.log_mono_time;
             tick.timings
                 .push(("longitudinal_ms".into(), Number::Float(elapsed)));
-        }
-        if model_topic.updated {
-            let [age, elapsed] = self.lateral_step(&views, parameters, clock, output)?;
+            Some(decoded)
+        } else {
+            None
+        };
+        if model_topic.updated && model_ready {
+            let [age, elapsed] = self.lateral_step(&views, decoded, parameters, clock, output)?;
             tick.timings
                 .push(("model_age_at_lateral_ms".into(), Number::Float(age)));
             tick.timings
                 .push(("lateral_and_assistance_ms".into(), Number::Float(elapsed)));
         }
         Ok(tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_trigger_cannot_lock_out_following_plans() {
+        let mut previous = 0;
+        for (stamp, now, due) in [
+            (0, 1, false),
+            (100_000_000, 100_000_000, true),
+            (u64::MAX, 130_000_000, false),
+            (99_000_000, 130_000_000, false),
+            (124_999_999, 130_000_000, false),
+            (125_000_000, 130_000_000, true),
+            (125_000_000, 150_000_000, false),
+            (150_000_000, 150_000_000, true),
+        ] {
+            let ready = valid_stamp(stamp, now) && interval_ready(previous, stamp);
+            assert_eq!(ready, due);
+            if ready {
+                previous = stamp;
+            }
+        }
     }
 }
