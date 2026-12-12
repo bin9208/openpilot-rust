@@ -984,17 +984,14 @@ impl<T: Transport> Client<T> {
             crate::selection::check_loaded(&self.session_contract().spec, &state)?;
             self.report("ready", "ready", None, Some(&state));
         }
-        let output = rpc::decode_floats(&response.payload[20..end])?;
-        let output = match omitted {
-            Some([start, stop]) => {
-                let mut whole = Vec::with_capacity(full);
-                whole.extend_from_slice(&output[..start]);
-                whole.resize(stop, 0.);
-                whole.extend_from_slice(&output[start..]);
-                whole
-            }
-            None => output,
-        };
+        // Decode into the final model layout, including the omitted state span.
+        let mut values = rpc::float_values(&response.payload[20..end])?;
+        let mut output = Vec::with_capacity(full);
+        if let Some([start, stop]) = omitted {
+            output.extend(values.by_ref().take(start));
+            output.resize(stop, 0.);
+        }
+        output.extend(values);
         self.session_contract().check_output(&output)?;
         deadline.remaining()?;
         self.last_frame = Some(frame);
@@ -1235,6 +1232,35 @@ mod tests {
         fn close(&mut self) {
             self.closed = true;
         }
+    }
+    #[test]
+    fn v3_preserves_outputs_on_both_sides_of_the_omitted_state() -> Result<(), Error> {
+        use crate::session_contract::SessionContract;
+
+        let session = SessionContract::parse(contract::contract()?, wire::Version::V3)?;
+        let [start, stop] = session.spec.range("hidden_state")?;
+        let count = session.spec.output_count()?;
+        let mut values = vec![0.; count - (stop - start)];
+        values[start - 1] = -1.25;
+        values[start] = 0.5;
+        *values.last_mut().unwrap() = 3.25;
+        let mut client = Client::new(AppWire {
+            replies: vec![reply(1, 42, 0, &values)].into(),
+            sent: Vec::new(),
+            closed: false,
+        });
+        client.session = Some(session);
+        client.ready = true;
+        let camera = vec![0; contract::WARPED_BYTES];
+        let deadline = Deadline::after(Duration::from_secs(1))?;
+        let output = client.infer(42, &camera, &[0.; 12], deadline, true)?;
+        assert_eq!(output.len(), count);
+        assert_eq!(output[..start], values[..start]);
+        assert!(output[start..stop].iter().all(|&v| v == 0.));
+        assert_eq!(output[stop..], values[start..]);
+        let flags = wire::word(&client.transport.sent[0], wire::HEADER_SIZE + 4);
+        assert_eq!(flags & 4, 0);
+        Ok(())
     }
     fn json_reply(kind: u16, sequence: u32, value: Value) -> Message {
         let payload = serde_json::to_vec(&value).unwrap();
