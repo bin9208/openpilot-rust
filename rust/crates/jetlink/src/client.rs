@@ -473,16 +473,28 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
     fn send(&mut self, kind: u16, payload: &[u8], deadline: Deadline) -> Result<u32, Error> {
+        self.send_with(kind, payload.len(), deadline, |bytes| {
+            bytes.extend_from_slice(payload);
+        })
+    }
+    fn send_with(
+        &mut self,
+        kind: u16,
+        payload_len: usize,
+        deadline: Deadline,
+        append: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<u32, Error> {
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or(Error::Contract("sequence exhausted"))?;
-        let bytes = wire::frame_version(
+        let bytes = wire::frame_with(
             kind,
             self.sequence,
-            payload,
+            payload_len,
             self.transport.gadget(),
             self.transport.version(),
+            append,
         )?;
         self.transport.send(&bytes, deadline)?;
         Ok(self.sequence)
@@ -881,8 +893,6 @@ impl<T: Transport> Client<T> {
         if self.sequence >= 0xffff_fffe {
             return Err(Error::Contract("sequence exhausted; reconnect"));
         }
-        let mut payload = Vec::with_capacity(8 + warped.len() + packed.len() * 4);
-        payload.extend(frame.to_le_bytes());
         let want_state = self.app.is_some() && crate::now_ns() >= self.telemetry_at;
         if want_state {
             self.telemetry_at = crate::now_ns().saturating_add(1_000_000_000);
@@ -906,15 +916,17 @@ impl<T: Transport> Client<T> {
             }
             | if want_state { 2 } else { 0 }
             | if map.is_some() { NAV_MAP_FLAG } else { 0 };
-        payload.extend(flags.to_le_bytes());
-        payload.extend(warped);
-        for value in packed {
-            payload.extend(value.to_le_bytes());
-        }
-        if let Some(map) = map {
-            payload.extend_from_slice(&map);
-        }
-        let seq = self.send(8, &payload, deadline)?;
+        let image = map.as_deref().unwrap_or_default();
+        let size = 8 + warped.len() + std::mem::size_of_val(packed) + image.len();
+        let seq = self.send_with(8, size, deadline, |bytes| {
+            bytes.extend(frame.to_le_bytes());
+            bytes.extend(flags.to_le_bytes());
+            bytes.extend_from_slice(warped);
+            for value in packed {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend_from_slice(image);
+        })?;
         if self.phase_enabled {
             self.phase.sent(self.source_sof);
         }
@@ -1303,15 +1315,12 @@ mod tests {
             .collect();
         assert_eq!(hellos.len(), 2);
         assert_eq!(hellos[0]["client"]["nonce"], hellos[1]["client"]["nonce"]);
-        let output = client
-            .infer(
-                7,
-                &vec![0; contract::WARPED_BYTES],
-                &[0.; 12],
-                Deadline::after(Duration::from_millis(50)).unwrap(),
-                true,
-            )
-            .unwrap();
+        let camera = vec![0xab; contract::WARPED_BYTES];
+        let mut packed = [0.; 12];
+        packed[3] = 1.;
+        packed[11] = -0.25;
+        let deadline = Deadline::after(Duration::from_millis(50)).unwrap();
+        let output = client.infer(7, &camera, &packed, deadline, true).unwrap();
         assert_eq!(output.len(), count);
         let bytes = &client.transport.sent[14];
         let header =
@@ -1319,6 +1328,12 @@ mod tests {
         assert_eq!(header.kind, 8);
         assert_eq!(wire::word(bytes, 36), 7);
         assert_eq!(header.length as usize, 8 + contract::WARPED_BYTES + 12 * 4);
+        let start = wire::HEADER_SIZE + 8;
+        let end = start + camera.len();
+        assert_eq!(&bytes[start..end], camera.as_slice());
+        for (i, value) in packed.iter().enumerate() {
+            assert_eq!(wire::word(bytes, end + i * 4), value.to_bits());
+        }
         assert_eq!(
             crate::selection::approved(cache.path())
                 .unwrap()
