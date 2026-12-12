@@ -19,11 +19,12 @@ impl Planner {
         &mut self,
         views: &Views<'_>,
         radar: &Radar,
+        radar_valid: bool,
         trigger: PlanningTrigger,
         parameters: &mut impl Parameters,
         clock: &impl Clock,
         output: &mut impl Output,
-    ) -> Result<f64, Error> {
+    ) -> Result<(f64, Decoded), Error> {
         let state = views.0;
         let radar_topic = state.topic("radarState")?;
         let model_topic = state.topic("modelV2")?;
@@ -37,14 +38,15 @@ impl Planner {
             None
         };
         let fast = if use_live {
-            Some(self.fast.build(
+            let points = radar_decode::selected_points(views.tracks()?, radar)?;
+            Some(self.fast.build_selected(
                 radar,
-                &radar_decode::points(views.tracks()?)?,
+                points.each_ref().map(Option::as_ref),
                 FastInput {
                     ego_speed: f64::from(views.car()?.get_v_ego()),
                     radar_mono_ns: radar_topic.log_mono_time,
                     live_mono_ns: live.log_mono_time,
-                    radar_valid: radar_topic.valid && radar_topic.alive,
+                    radar_valid,
                     live_valid: live.valid && live.alive,
                 },
             )?)
@@ -53,8 +55,8 @@ impl Planner {
         };
         let fast_seconds = fast_started.map_or(0., |start| clock.monotonic() - start);
         let selected = fast.as_ref().map_or(radar, |fast| &fast.radar_state);
-        let use_live_time = fast.as_ref().is_some_and(|fast| fast.lead_mask != 0);
-        let stopping = self.stopping.update(
+        let live_mask = fast.as_ref().map_or(0, |fast| fast.lead_mask);
+        let stopping = self.stopping.update_with_live(
             selected,
             StopInput {
                 stopping: self.config.longitudinal.longitudinal_control
@@ -63,17 +65,16 @@ impl Planner {
                     && self.carrot.mode == PlannerMode::Acc
                     && !views.car()?.get_gas_pressed(),
                 speed: f64::from(views.car()?.get_v_ego()),
-                mono_time_ns: if use_live_time {
-                    live.log_mono_time
-                } else {
-                    radar_topic.log_mono_time
-                },
-                valid: views.available(&["radarState", "carState"])?
+                mono_time_ns: radar_topic.log_mono_time,
+                valid: radar_valid
+                    && views.available(&["carState", "controlsState"])?
                     && (!use_live || (live.valid && live.alive)),
             },
+            live.log_mono_time,
+            live_mask,
         )?;
         let decoded = Decoded::read(views)?;
-        let input = decoded.longitudinal(views, &stopping)?;
+        let input = decoded.longitudinal(views, &stopping, radar_valid)?;
         let mut signals = super::super::signals::Source::new(
             &mut self.signals,
             views,
@@ -101,13 +102,16 @@ impl Planner {
             &self.carrot,
             Metadata {
                 now_ns: clock.message_time()?,
-                valid: state.all_checks(&["carState", "controlsState", "selfdriveState"])?,
+                valid: self.longitudinal.mpc.solution_status == 0
+                    && model_topic.valid
+                    && model_topic.alive
+                    && state.all_checks(&["carState", "controlsState", "selfdriveState"])?,
                 model_ns: model_topic.log_mono_time,
                 radar_ns: radar_topic.log_mono_time,
                 live_ns: if live.seen { live.log_mono_time } else { 0 },
                 planner_seconds,
                 fast_seconds,
-                fast_mask: fast.as_ref().map_or(0, |fast| fast.lead_mask),
+                fast_mask: live_mask,
                 fast_id: fast.as_ref().map_or(-1, |fast| fast.lead_one_track_id),
                 trigger,
                 fast_reason: fast
@@ -117,6 +121,9 @@ impl Planner {
             },
         )?;
         output.send("longitudinalPlan", &bytes)?;
-        Ok((clock.monotonic() - started) * 1000.)
+        if let Some(bytes) = publication::noo_stop(&self.longitudinal, clock.message_time()?)? {
+            output.send("nooStop", &bytes)?;
+        }
+        Ok(((clock.monotonic() - started) * 1000., decoded))
     }
 }

@@ -1,5 +1,7 @@
 //! Native Jetlink contract, source policy and deadline-bounded local transport.
 pub mod adapter;
+pub mod app_pick;
+pub mod aux;
 pub mod client;
 pub mod contract;
 pub mod fault;
@@ -8,6 +10,7 @@ pub mod gadget;
 pub mod mobile;
 pub mod model_spec;
 pub mod owner;
+pub mod park;
 pub mod peer;
 pub mod phase;
 pub mod physical;
@@ -18,6 +21,7 @@ pub mod rpc;
 pub mod runtime;
 pub mod selection;
 pub mod session_contract;
+pub mod shared_input;
 pub mod status;
 pub mod tcp;
 pub mod transition;
@@ -32,6 +36,9 @@ pub enum Error {
     Native(String),
     #[error("Jetlink contract: {0}")]
     Contract(&'static str),
+    /// What the phone or Jetson answered, with the values needed to act on it.
+    #[error("Jetlink peer: {0}")]
+    Peer(String),
     #[error("Jetlink deadline exceeded")]
     Deadline,
     #[error("Jetlink session closed")]

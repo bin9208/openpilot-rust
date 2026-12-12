@@ -91,7 +91,6 @@ _services: dict[str, tuple] = {
   "navRoute": (True, 0.),
   "navRouteNavd": (True, 0.),
   "navThumbnail": (True, 0.),
-  "navModel": (True, 2., 4.),
   "mapRenderState": (True, 2., 1.),
   "qRoadEncodeIdx": (False, 20.),
   "userBookmark": (True, 0., 1),
@@ -108,6 +107,9 @@ _services: dict[str, tuple] = {
   "navInstructionCarrot": (True, 1., 10),
   "carrotNavi": (True, 2.),
   "carrotNaviMedia": (False, 20., None, QueueSize.BIG),
+  "nooInput": (True, 5.),
+  "nooAux": (True, 20.),
+  "nooStop": (True, 20.),
 
   # debug
   "uiDebug": (True, 0., 1),

@@ -45,7 +45,7 @@ impl CarrotPlanner {
         self.frame += 1;
         self.params_count += 1;
         if self.params_count.is_multiple_of(10) {
-            let selected = DrivingMode::try_from(parameters.integer("MyDrivingMode")?)?;
+            let selected = DrivingMode::from_setting(parameters.integer("MyDrivingMode")?);
             if selected != self.driving_mode_last {
                 self.disable_auto = true;
             }
@@ -60,11 +60,15 @@ impl CarrotPlanner {
         match self.params_count {
             10 => self.config.traffic_light_mode = parameters.integer("TrafficLightDetectMode")?,
             20 => {
+                let mut gaps = [0.; 4];
                 for (index, key) in ["TFollowGap1", "TFollowGap2", "TFollowGap3", "TFollowGap4"]
                     .into_iter()
                     .enumerate()
                 {
-                    self.config.gaps.gaps[index] = parameters.float(key)? / 100.;
+                    gaps[index] = parameters.float(key)? / 100.;
+                }
+                if gaps.iter().all(|gap| gap.is_finite() && *gap > 0.) {
+                    self.config.gaps.gaps = gaps;
                 }
                 self.config.response_base = parameters.integer("LeadAccelResponse")?.clamp(0, 5);
                 for (index, key) in [
@@ -78,11 +82,16 @@ impl CarrotPlanner {
                 {
                     self.config.response_overrides[index] = parameters.integer(key)?.clamp(-1, 5);
                 }
-                self.config.lane_change_ratio = parameters.float("DynamicTFollowLC")? / 100.;
+                let ratio = parameters.float("DynamicTFollowLC")? / 100.;
+                self.config.lane_change_ratio = if ratio.is_finite() { ratio } else { 1. };
                 self.config.gaps.speed_factor = parameters.integer("SpeedTFFactor")?.clamp(10, 30);
-                self.config.gaps.decel_boost = parameters.float("TFollowDecelBoost")? / 100.;
+                let boost = parameters.float("TFollowDecelBoost")? / 100.;
+                if boost.is_finite() && boost >= 0. {
+                    self.config.gaps.decel_boost = boost;
+                }
             }
             30 => {
+                let mut limits = [0.; 7];
                 for (index, key) in [
                     "CruiseMaxVals0",
                     "CruiseMaxVals1",
@@ -95,17 +104,28 @@ impl CarrotPlanner {
                 .into_iter()
                 .enumerate()
                 {
-                    self.config.cruise_maximum[index] = parameters.float(key)? / 100.;
+                    limits[index] = parameters.float(key)? / 100.;
+                }
+                if limits.iter().all(|limit| limit.is_finite() && *limit >= 0.) {
+                    self.config.cruise_maximum = limits;
                 }
             }
             40 => {
-                self.config.stop_distance = parameters.float("StopDistanceCarrot")? / 100.;
+                let stop = parameters.float("StopDistanceCarrot")? / 100.;
+                if stop.is_finite() && stop > 0. {
+                    self.config.stop_distance = stop;
+                }
                 self.config.eco_over_speed = parameters.integer("CruiseEcoControl")?;
                 self.config.navigation_decel =
                     f64::from(parameters.integer("AutoNaviSpeedDecelRate")?) * 0.01;
-                self.config.change_cost_starting = parameters.float("AChangeCostStarting")?;
-                self.config.traffic_stop_adjust =
-                    parameters.float("TrafficStopDistanceAdjust")? / 100.;
+                let cost = parameters.float("AChangeCostStarting")?;
+                if cost.is_finite() && cost >= 0. {
+                    self.config.change_cost_starting = cost;
+                }
+                let adjust = parameters.float("TrafficStopDistanceAdjust")? / 100.;
+                if adjust.is_finite() {
+                    self.config.traffic_stop_adjust = adjust;
+                }
             }
             100.. => self.params_count = 0,
             _ => {}
@@ -132,5 +152,62 @@ impl CarrotPlanner {
             ],
             &self.config.cruise_maximum,
         )? * factor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Settings {
+        corrupt: bool,
+    }
+
+    impl Parameters for Settings {
+        fn integer(&mut self, _: &'static str) -> Result<i32, Error> {
+            Ok(0)
+        }
+
+        fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+            if self.corrupt {
+                return Ok(match key {
+                    "TFollowGap3" | "StopDistanceCarrot" => 0.,
+                    "CruiseMaxVals4" | "TrafficStopDistanceAdjust" => f64::NAN,
+                    "TFollowDecelBoost" | "AChangeCostStarting" => f64::INFINITY,
+                    "DynamicTFollowLC" => f64::NAN,
+                    _ => 50.,
+                });
+            }
+            Ok(match key {
+                "StopDistanceCarrot" => 550.,
+                "TrafficStopDistanceAdjust" => -150.,
+                "AChangeCostStarting" => 10.,
+                "TFollowDecelBoost" => 75.,
+                "DynamicTFollowLC" => 90.,
+                _ => 125.,
+            })
+        }
+    }
+
+    #[test]
+    fn corrupt_values_keep_complete_curves_and_signed_stop_adjustment() -> Result<(), Error> {
+        let mut params = Settings { corrupt: false };
+        let mut planner = CarrotPlanner::new(&mut params)?;
+        for corrupt in [false, true, false] {
+            params.corrupt = corrupt;
+            for frame in [19, 29, 39] {
+                planner.params_count = frame;
+                planner.parameters_update(&mut params)?;
+            }
+            assert_eq!(planner.config.gaps.gaps, [1.25; 4]);
+            assert_eq!(planner.config.gaps.decel_boost, 0.75);
+            let ratio = if corrupt { 1. } else { 0.9 };
+            assert_eq!(planner.config.lane_change_ratio, ratio);
+            assert_eq!(planner.config.cruise_maximum, [1.25; 7]);
+            assert_eq!(planner.config.stop_distance, 5.5);
+            assert_eq!(planner.config.change_cost_starting, 10.);
+            assert_eq!(planner.config.traffic_stop_adjust, -1.5);
+        }
+        Ok(())
     }
 }

@@ -1,10 +1,10 @@
 use crate::{process, Options};
-use openpilot_cereal::car_capnp::car_params;
-use openpilot_desire::command::CommandReader;
+use openpilot_cereal::{car_capnp::car_params, custom_capnp::carrot_man};
+use openpilot_desire::{command::CommandReader, helper::DesireHelper};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
-    jetlink, parameters,
+    indicator, jetlink, noo, noo_aux, parameters,
     publication::{Output, Publication, Sources},
     state::State,
     usb_selection, Error,
@@ -21,9 +21,7 @@ use openpilot_messaging::{
 };
 use openpilot_model_runtime::catalog::Catalog;
 use openpilot_modeld::{
-    calibration::DrivingCalibration,
-    camera::{receive_pair, CameraSource},
-    inputs::DropTracker,
+    calibration::DrivingCalibration, camera::receive_pair_traced, inputs::DropTracker,
     model_wire::ModelTiming,
 };
 use std::{
@@ -62,56 +60,62 @@ pub fn run(
         .client
         .layout()
         .ok_or(Error::Contract("connected camera has no layout"))?;
-    let mut runtime = process::model(&catalog, &layout, logger)?;
+    // InternalDrivingModel selects a model from internal_model::MODELS; each
+    // non-CD210 model is a catalog next to CD210's. Any failure to load it
+    // keeps driving on CD210, and the screen badge and Carrot Web show it
+    // through InternalDrivingModelStatus.
+    let wanted = openpilot_driving_modeld::internal_model::selected(
+        parameters::integer(&params, "InternalDrivingModel").unwrap_or(0),
+    );
+    let mut selection_error = None;
+    let alternative =
+        if wanted.directory == openpilot_driving_modeld::internal_model::CD210.directory {
+            None
+        } else {
+            let path = options.catalog.with_file_name(wanted.directory);
+            Catalog::load(&path)
+                .map_err(|error| selection_error = Some(format!("model files: {error}")))
+                .ok()
+        };
+    let mut runtime = match alternative
+        .as_ref()
+        .map(|alternative| process::model(alternative, &layout, logger))
+    {
+        Some(Ok(runtime)) => runtime,
+        Some(Err(error)) => {
+            selection_error = Some(format!("load: {error}"));
+            process::model(&catalog, &layout, logger)?
+        }
+        None => process::model(&catalog, &layout, logger)?,
+    };
+    if let Some(error) = &selection_error {
+        logger.emit(
+            log_site!(),
+            Record::text(
+                Level::Error,
+                format!("{} unavailable, using CD210: {error}", wanted.name),
+            ),
+        )?;
+    }
+    params.put(
+        "InternalDrivingModelStatus",
+        serde_json::json!({
+            "selected": wanted.id,
+            "running": runtime.model_id(),
+            "error": selection_error,
+        })
+        .to_string()
+        .as_bytes(),
+    )?;
     let camera = [
         u32::try_from(layout.width).map_err(|_| Error::Contract("camera width"))?,
         u32::try_from(layout.height).map_err(|_| Error::Contract("camera height"))?,
     ];
-    match usb_selection::start(&usb_config, &params, camera) {
-        Ok(Some(model)) => {
-            let started = Instant::now();
-            let image = loop {
-                if let Some(frame) = main.receive()? {
-                    break frame;
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if started.elapsed() >= Duration::from_secs(2) {
-                    return Err(Error::Contract(
-                        "camera unavailable for internal standby warmup",
-                    ));
-                }
-            };
-            runtime.warm_internal(&image.buffer.bytes)?;
-            runtime.enable_usb(model);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            logger.emit(
-                log_site!(),
-                Record::text(
-                    Level::Error,
-                    format!("eGPU model load failed; using internal GPU: {error}"),
-                ),
-            )?;
-        }
-    }
-    let mut recovery = if runtime.uses_usb() {
-        openpilot_usbgpu::model::compiled_path(&usb_config.paths).and_then(|path| {
-            openpilot_driving_modeld::recovery_prepare::Preparation::capture(
-                &path,
-                &usb_config.worker,
-                &usb_config.paths.assets,
-                camera,
-            )
-            .and_then(openpilot_driving_modeld::recovery::Recovery::new)
-            .map_err(|error| eprintln!("eGPU background recovery unavailable: {error}"))
-            .ok()
-        })
-    } else {
-        None
-    };
+    let usb_discovery = usb_selection::monitor(usb_config, params.clone(), camera)
+        .map_err(|error| eprintln!("eGPU discovery unavailable: {error}"))
+        .ok();
+    let mut recovery = None;
+    let mut usb_first_publication = false;
     let mut subscribers = SubMaster::for_runtime(bus::TOPICS, SubscriberOptions::default())?;
     let mut publishers = PubMaster::for_runtime(bus::OUTPUTS)?;
     let Some(car_params) = process::car_params(&params, stop)? else {
@@ -146,7 +150,39 @@ pub fn run(
     );
     let mut calibration = DrivingCalibration::default();
     let mut drops = DropTracker::default();
-    let mut publication = Publication::default();
+    let fingerprint = car_params
+        .get_root::<car_params::Reader>()?
+        .get_car_fingerprint()?
+        .to_str()?
+        .to_owned();
+    let support = indicator::Support::read(car_params.get_root::<car_params::Reader>()?)?;
+    let supported = support.any();
+    let (tesla_signals, native_voice) = {
+        let cp = car_params.get_root::<car_params::Reader>()?;
+        let brand = cp.get_brand()?.to_str()?;
+        let flags = cp.get_flags();
+        // carrot voice_indicator.native_indicator: EA_02 or Hyundai SPAS2.
+        const HYUNDAI_NATIVE: u32 = (1 << 13) | 1 | (1 << 5); // CANFD | CANFD_HDA2 | ENABLE_BLINKERS
+                                                              // carrot 2accb1fa3: a Kick car has no native voice route.
+        let native = !cp.get_passive()
+            && !support.kick
+            && ((brand == "volkswagen" && flags & 16384 != 0)
+                || (brand == "hyundai" && flags & HYUNDAI_NATIVE == HYUNDAI_NATIVE));
+        (brand == "tesla" && flags & 32 != 0, native) // TeslaFlags.AUTO_TURN_SIGNALS
+    };
+    let mut publication = Publication::new(
+        DesireHelper::new(
+            supported,
+            if supported {
+                indicator::startup_journal()
+            } else {
+                None
+            },
+        )
+        .with_kick(support.kick)
+        .with_tesla(tesla_signals, (process::monotonic() * 1e9) as u64)
+        .with_assistant(&fingerprint, native_voice),
+    );
     let mut commands = CommandReader::new(
         Path::new("/dev/shm/carrot-bluetooth"),
         "lane",
@@ -159,23 +195,36 @@ pub fn run(
         .parse::<i64>()
         .map_err(|_| Error::Contract("invalid SIMULATION"))?
         != 0;
-    let mut external = openpilot_jetlink::runtime::Runtime::new(
-        Path::new("/dev/shm/carrot-jetlink.sock"),
-        params.get_bool("JetlinkActive")? || params.get_bool("JetlinkLossLatched")?,
-    )?;
+    let mut navigation_input = openpilot_driving_modeld::navigation::NavigationInput::default();
+    let mut external =
+        openpilot_jetlink::runtime::Runtime::new(Path::new("/dev/shm/carrot-jetlink.sock"))?;
     let mut external_stored = None;
     let mut external_display = jetlink::ModelStatusWriter::new(std::path::Path::new(
         openpilot_jetlink::status::MODEL_STATUS,
     ));
     let mut frame_count = 0u64;
+    let mut noo_aux_filter = noo_aux::Filter::default();
+    // Set while frames are answered by the peer model only.
+    let mut internal_stale = false;
+    let mut camera_gap = openpilot_driving_modeld::camera_gap::CameraGapTrace::default();
     let mut diagnostics = RuntimeDiagnostics::new("modeld", 1.0);
+    // Reuse an empty instruction after carrotMan stops publishing.
+    let mut empty = capnp::message::Builder::new_default();
+    empty.init_root::<carrot_man::Builder>();
+    let idle_navigation = empty.get_root_as_reader::<carrot_man::Reader>()?;
     while !stop.load(Ordering::Relaxed) {
+        if let Some(candidate) = usb_discovery.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            recovery = Some(candidate);
+        }
         let loop_start = process::monotonic();
         let cpu_start = thread_cpu();
         if state.begin_iteration() {
             state.refresh(parameters::settings(&params)?);
         }
-        let Some(pair) = receive_pair(&mut main, extra.as_mut())? else {
+        camera_gap.received.clear();
+        let Some(pair) =
+            receive_pair_traced(&mut main, extra.as_mut(), Some(&mut camera_gap.received))?
+        else {
             logger.emit(
                 log_site!(),
                 Record::text(
@@ -213,29 +262,49 @@ pub fn run(
             )?;
         }
         let (lateral, longitudinal) = state.action_times();
-        runtime.update_inputs(openpilot_driving_modeld::usb_model::Controls {
+        let model_controls = openpilot_driving_modeld::usb_model::Controls {
             desire: i32::from(publication.desire.desire),
             is_rhd: sources.monitoring.get_is_r_h_d(),
             lateral_time: lateral,
             longitudinal_time: longitudinal,
-        });
+        };
+        runtime.update_inputs(model_controls);
         let start = Instant::now();
+        let inference_started = process::monotonic();
         let camera_age_at_run_ms =
             (process::monotonic() - frame.metadata.timestamp_eof as f64 * 1e-9) * 1000.0;
         let inference_cpu_start = thread_cpu();
-        let controls_fresh = subscribers.state.all_valid(&["carState", "carControl"])?
-            && subscribers.state.all_alive(&["carState", "carControl"])?;
+        let join_now = process::monotonic();
+        let mut join_valid = [false; 3];
+        let mut join_received = [0.; 3];
+        for (index, name) in ["carState", "selfdriveState", "carControl"]
+            .into_iter()
+            .enumerate()
+        {
+            let topic = subscribers.state.topic(name)?;
+            join_valid[index] = topic.valid && topic.alive;
+            join_received[index] = topic.receive_time;
+        }
         let controls = openpilot_jetlink::transition::ControlState {
-            standstill: controls_fresh && sources.car.get_standstill(),
-            cruise_enabled: sources.car.get_cruise_state()?.get_enabled(),
-            lateral_active: sources.control.get_lat_active(),
-            enabled: sources.control.get_enabled(),
+            join_allowed: openpilot_driving_modeld::recovery::may_join(
+                join_now,
+                join_valid,
+                join_received,
+                sources.car.get_standstill(),
+                f64::from(sources.car.get_v_ego()),
+                sources.car.get_steering_pressed(),
+            ),
+            warm_join: openpilot_driving_modeld::recovery::may_join_warm(
+                state.settings.jetlink_join_driving,
+                join_now,
+                join_valid,
+                join_received,
+                f64::from(sources.car.get_v_ego()),
+                f64::from(sources.car.get_steering_angle_deg()),
+                sources.car.get_left_blinker() || sources.car.get_right_blinker(),
+                publication.desire.desire,
+            ),
         };
-        let mode = openpilot_jetlink::transition::Mode::from_setting(parameters::integer(
-            &params,
-            "JetlinkMode",
-        )?);
-        let validation = params.get("JetlinkValidation")?;
         let mut desire = [0.0; 8];
         let desire_index = usize::from(u16::from(publication.desire.desire));
         if let Some(value) = desire.get_mut(desire_index) {
@@ -246,38 +315,105 @@ pub fn run(
         } else {
             [1.0, 0.0]
         };
+        let usb_navigation = runtime.usb_navigation_model();
+        // NOO input v0: built at 5 Hz for the log, every frame for NavModelCommand 2.
+        let v_ego = f64::from(sources.car.get_v_ego());
+        let noo_now = process::monotonic();
+        let rpy = sources
+            .calibration
+            .get_rpy_calib()
+            .ok()
+            .filter(|rpy| rpy.len() == 3)
+            .map(|rpy| [rpy.get(0), rpy.get(1), rpy.get(2)].map(f64::from));
+        let noo_log = frame_count.is_multiple_of(4);
+        let navi_only = || noo::Inputs {
+            navi: noo::read_navi(&subscribers.state, noo_now).unwrap_or(None),
+            recog: None,
+        };
+        let noo_inputs = if noo_log {
+            Some(noo::read(&subscribers.state, rpy, v_ego, noo_now))
+        } else {
+            (navigation_input.mode() == 2).then(navi_only)
+        };
+        let noo_vector = noo_inputs.as_ref().map(noo::vector);
+        if let Some(inputs) = noo_inputs.as_ref() {
+            noo_aux_filter.set_turn(noo_aux::turn(inputs), noo_now);
+            let lanes = inputs.navi.as_ref().and_then(|n| n.lanes.as_ref());
+            noo_aux_filter
+                .set_map_lanes(lanes.map_or(0, |l| l.count), lanes.map_or(0, |l| l.current));
+        }
+        let navigation = navigation_input
+            .update(
+                usb_navigation.is_some() || external.navigation_model(),
+                v_ego,
+                || match noo_vector {
+                    Some(vector) => noo::without_recognizer(vector),
+                    // The mode can change in update() on the same frame.
+                    None => noo::model_vector(&navi_only()),
+                },
+            )
+            .unwrap_or([0.; openpilot_modeld::navigation::NAVIGATION_LEN]);
+        if let (true, Some(inputs), Some(vector)) =
+            (noo_log, noo_inputs.as_ref(), noo_vector.as_ref())
+        {
+            if inputs.navi.is_some() || inputs.recog.is_some() {
+                publishers.send(
+                    "nooInput",
+                    &noo::message(
+                        vector,
+                        inputs,
+                        (noo_now * 1e9) as u64,
+                        navigation_input.mode(),
+                    )?,
+                )?;
+            }
+        }
+        if let Some(model) = usb_navigation {
+            model.set_navigation(&navigation)?;
+        }
         external.begin(
             openpilot_jetlink::runtime::FrameInput {
-                mode,
                 controls,
                 frame: frame.metadata.frame_id,
                 source_sof: frame.metadata.timestamp_sof,
                 prepare_only: dropped.prepare_only,
-                camera_ready: calibration.seen()
-                    && controls_fresh
-                    && !params.get_bool("UsbGpuActive")?,
-                validation: validation.as_deref(),
+                camera_ready: calibration.seen() && !runtime.uses_usb(),
                 desire,
                 traffic,
                 action: [lateral as f32, longitudinal as f32],
+                navigation,
             },
             || {
                 runtime
                     .warp_for_jetlink(
-                        &frame.buffer.bytes,
-                        &extra_frame.buffer.bytes,
+                        &frame.buffer,
+                        &extra_frame.buffer,
                         [calibration.main(), calibration.extra()],
                     )
                     .map_err(|error| openpilot_jetlink::Error::Native(error.to_string()))
             },
         );
         jetlink::persist(&params, &mut external_stored, &external.status)?;
-        let prediction = runtime.infer(
-            &frame.buffer.bytes,
-            &extra_frame.buffer.bytes,
-            [calibration.main(), calibration.extra()],
-            dropped.prepare_only,
-        );
+        // carrot's JoiningModel.run: a frame the peer model answers is not also
+        // run on the internal model. The internal model's history goes stale
+        // meanwhile and is cleared before its next run.
+        let external_frame = external.awaiting_frame() && !runtime.uses_usb();
+        let prediction = if external_frame {
+            internal_stale = true;
+            Ok(None)
+        } else {
+            if internal_stale {
+                runtime.reset_internal()?;
+                runtime.update_inputs(model_controls);
+                internal_stale = false;
+            }
+            runtime.infer(
+                &frame.buffer,
+                &extra_frame.buffer,
+                [calibration.main(), calibration.extra()],
+                dropped.prepare_only,
+            )
+        };
         let prediction = match prediction {
             Ok(prediction) => prediction,
             Err(error) if runtime.uses_usb() => {
@@ -307,7 +443,24 @@ pub fn run(
             }
             Err(error) => return Err(error),
         };
-        let prediction = external.finish(prediction);
+        let mut prediction = external.finish(prediction);
+        if external_frame && prediction.is_none() {
+            // "Jetlink failed; restoring local model": the peer's frame was
+            // lost (the fault file already asks for disengagement), so this
+            // frame is answered by the internal model from a cleared history.
+            runtime.reset_internal()?;
+            runtime.update_inputs(model_controls);
+            internal_stale = false;
+            prediction = runtime.infer(
+                &frame.buffer,
+                &extra_frame.buffer,
+                [calibration.main(), calibration.extra()],
+                dropped.prepare_only,
+            )?;
+            if prediction.is_some() {
+                external.count_native_output();
+            }
+        }
         jetlink::persist(&params, &mut external_stored, &external.status)?;
         external_display.update_selected(
             &external.status,
@@ -320,12 +473,28 @@ pub fn run(
         let inference_cpu_ms = (thread_cpu() - inference_cpu_start) * 1000.0;
         let published = prediction.is_some();
         if let Some(prediction) = prediction {
+            // Use the current lines for desire, but commit the filter only once
+            // this frame has passed the same publication deadline as modelV2.
+            let mut noo_line_block = [false; 2];
+            let pending_aux = prediction.noo_aux.as_ref().map(|aux| {
+                let aux_now = process::monotonic();
+                let mut next = noo_aux_filter.clone();
+                let out = next.update(aux, v_ego, aux_now);
+                noo_line_block = out.line_block;
+                (aux, next, out, (aux_now * 1e9) as u64, noo_aux::boot_ns())
+            });
             let config = if (publication.desire.frame + 1).is_multiple_of(100) {
                 Some(parameters::desire_config(&params)?)
             } else {
                 None
             };
             let now = process::timestamp()?;
+            let desire_now = now as f64 * 1e-9;
+            let navigation = if subscribers.state.topic("carrotMan")?.fresh(desire_now, 1.) {
+                sources.navigation
+            } else {
+                idle_navigation
+            };
             let mut messages = publication.build(
                 &mut state,
                 Output {
@@ -350,29 +519,80 @@ pub fn run(
                 },
                 Sources {
                     car: sources.car,
-                    navigation: sources.navigation,
+                    navigation,
+                    lane: bus::nav_lane(&subscribers.state).unwrap_or(None),
+                    // 12-09 drive (00000d14): the aux head's stop line jumped 8-24 m and
+                    // held left turns past TMAP's point, and its lines held right turns
+                    // to the end; turn timing is the recognizer's line and TMAP again.
+                    stop_line: bus::stop_line(&subscribers.state, rpy, v_ego, desire_now),
                     radar: sources.radar,
+                    noo_line_block,
+                    // Off since the 12-09 drive (see stop_line above); logged in nooAux.
+                    noo_turn_lines: None,
                     lateral_active: sources.control.get_lat_active(),
                     live_lateral_delay: sources.delay.get_lateral_delay().into(),
+                    indicator: indicator::inputs(
+                        &subscribers.state,
+                        sources.control,
+                        &params,
+                        &publication.desire,
+                        desire_now,
+                    )?,
                 },
                 || config.clone().unwrap_or_default(),
                 |allowed| commands.read(allowed, process::monotonic()),
             )?;
-            let fresh = external.valid_at_publish();
+            let mut fresh = true;
+            if let Some((aux, next, mut out, mono_ns, boot_ns)) = pending_aux {
+                fresh = external.valid_at_publish();
+                out.valid &= calibration.seen() && fresh;
+                if out.valid {
+                    noo_aux_filter = next;
+                }
+                publishers.send(
+                    "nooAux",
+                    &noo_aux::message(aux, &out, frame.metadata.frame_id, mono_ns, boot_ns)?,
+                )?;
+            }
+            fresh = fresh && external.valid_at_publish();
+            if fresh && calibration.seen() {
+                noo_aux_filter.lane_change(
+                    match publication.desire.lane_change_state {
+                        openpilot_desire::types::State::Off => 0,
+                        openpilot_desire::types::State::PreLaneChange => 1,
+                        openpilot_desire::types::State::Starting => 2,
+                        openpilot_desire::types::State::Finishing => 3,
+                    },
+                    publication.desire.lane_change_direction,
+                );
+            }
             jetlink::persist(&params, &mut external_stored, &external.status)?;
             jetlink::publication(&mut messages, &external.status, fresh)?;
-            publishers.send("modelV2", &messages.model)?;
-            publishers.send("drivingModelData", &messages.driving)?;
-            publishers.send("cameraOdometry", &messages.pose)?;
-            if runtime.uses_usb() {
+            publishers.send(
+                "modelV2",
+                &capnp::serialize::write_message_to_words(&messages.model),
+            )?;
+            publishers.send(
+                "drivingModelData",
+                &capnp::serialize::write_message_to_words(&messages.driving),
+            )?;
+            publishers.send(
+                "cameraOdometry",
+                &capnp::serialize::write_message_to_words(&messages.pose),
+            )?;
+            if usb_first_publication && runtime.uses_usb() {
                 usb_selection::published(&params)?;
+                usb_first_publication = false;
             }
         }
         if !runtime.uses_usb() {
             if let Some(active_recovery) = &mut recovery {
                 let now = process::monotonic();
                 let camera_age = now - frame.metadata.timestamp_eof as f64 * 1e-9;
-                let healthy = published && calibration.seen() && (0. ..0.15).contains(&camera_age);
+                let healthy = published
+                    && !external_frame
+                    && calibration.seen()
+                    && (0. ..0.15).contains(&camera_age);
                 let join_topics = ["carState", "selfdriveState", "carControl"];
                 let mut valid = [false; 3];
                 let mut received = [0.; 3];
@@ -389,26 +609,76 @@ pub fn run(
                     f64::from(sources.car.get_v_ego()),
                     sources.car.get_steering_pressed(),
                 );
+                let join = join
+                    && !external_frame
+                    && !sources.control.get_lat_active()
+                    && !sources.control.get_long_active();
+                let previous = active_recovery.policy.state;
                 let recovered = active_recovery
                     .observe(now, healthy, now - camera_ready, dropped.dropped > 0)
                     .and_then(|()| {
-                        active_recovery.tick(now, params.get_bool("UsbGpuPresent")?, join)
+                        active_recovery.tick(
+                            now,
+                            params.get_bool("UsbGpuPresent")?
+                                && params.get_bool("UsbGpuCompiled")?,
+                            join,
+                        )
                     });
                 match recovered {
                     Ok(Some(model)) => {
                         runtime.enable_usb(model);
+                        usb_first_publication = true;
                         params.put_bool("UsbGpuStartupFailed", false)?;
-                        params.put_bool("UsbGpuActive", true)?;
                         params.put_bool("UsbGpuLoading", true)?;
                         drops.reset_warmup();
                     }
+                    Ok(None) if previous != active_recovery.policy.state => {
+                        use openpilot_driving_modeld::recovery_policy::State;
+                        match active_recovery.policy.state {
+                            State::Recovering | State::Ready => {
+                                params.put_bool("UsbGpuLoading", true)?
+                            }
+                            State::Stopped => usb_selection::fail(&params)?,
+                            _ => params.put_bool("UsbGpuLoading", false)?,
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) => {
+                        usb_selection::fail(&params)?;
                         eprintln!("eGPU recovery disabled; retaining internal model: {error}");
                         recovery = None;
                     }
                 }
             }
+        }
+        {
+            let now = process::monotonic();
+            let backend = if external.status.decision.source
+                == openpilot_jetlink::transition::Source::Jetlink
+            {
+                "jetlink"
+            } else if runtime.uses_usb() {
+                "usbgpu"
+            } else {
+                "internal"
+            };
+            camera_gap.record(
+                logger,
+                now,
+                frame.metadata.frame_id,
+                dropped.dropped,
+                backend,
+                &[
+                    ("camera_wait", (camera_ready - loop_start) * 1000.0),
+                    (
+                        "before_inference",
+                        (inference_started - camera_ready) * 1000.0,
+                    ),
+                    ("inference", model_execution_time * 1000.0),
+                    ("postprocess", (now - inference_finished) * 1000.0),
+                    ("loop", (now - loop_start) * 1000.0),
+                ],
+            );
         }
         FrameTiming {
             frame_id: frame.metadata.frame_id,
@@ -424,12 +694,10 @@ pub fn run(
             cpu_end: thread_cpu(),
             dropped: dropped.dropped,
             published,
+            jetlink: external.frame_stages_ms(),
         }
         .record(&mut diagnostics, logger);
         frame_count += 1;
-        if frame_count.is_multiple_of(20) {
-            usb_selection::refresh(&usb_config, &params)?;
-        }
         if options.frames == Some(frame_count) {
             break;
         }

@@ -10,6 +10,8 @@ pub struct Adapter {
     plan: [usize; 2],
     hidden: Option<[usize; 2]>,
     previous_features: Vec<f32>,
+    /// A navigation graph (N16): `navigation` follows the 12 scalars.
+    navigation: bool,
 }
 impl Adapter {
     pub fn new() -> Result<Self, Error> {
@@ -40,6 +42,7 @@ impl Adapter {
                 vec![0.; spec.range("hidden_state")?[1] - spec.range("hidden_state")?[0]]
             },
             previous_desire: [0.0; 8],
+            navigation: spec.navigation(),
             reset_next: true,
             plan: slices["plan"],
             slices,
@@ -72,16 +75,20 @@ impl Adapter {
         desire[0] = 0.0;
         let mut packed = [0.0; 12];
         for i in 0..8 {
+            if !desire[i].is_finite() {
+                return Err(Error::Contract("nonfinite desire"));
+            }
             packed[i] = if desire[i] - self.previous_desire[i] > 0.99 {
                 desire[i]
             } else {
                 0.0
             };
         }
-        self.previous_desire = desire;
         packed[8..10].copy_from_slice(&traffic);
         packed[10..12].copy_from_slice(&action);
         contract::check_input(warped, &packed)?;
+        // Only accepted inputs consume a rising desire pulse.
+        self.previous_desire = desire;
         Ok(Some(packed))
     }
     pub fn prepare_session(
@@ -90,10 +97,20 @@ impl Adapter {
         desire: [f32; 8],
         traffic: [f32; 2],
         action: [f32; 2],
+        navigation: &[f32; crate::model_spec::NAVIGATION_FLOATS],
         packed_count: usize,
     ) -> Result<Vec<f32>, Error> {
-        if packed_count != 12 && packed_count != 12 + self.previous_features.len() {
+        let extra = if self.navigation {
+            crate::model_spec::NAVIGATION_FLOATS
+        } else {
+            self.previous_features.len()
+        };
+        // Only a graph without navigation can send the scalars alone.
+        if packed_count != 12 + extra && (self.navigation || packed_count != 12) {
             return Err(Error::Contract("session recurrent packed size"));
+        }
+        if self.navigation && !navigation.iter().all(|v| v.is_finite()) {
+            return Err(Error::Contract("navigation input finite"));
         }
         let controls = self
             .prepare(warped, desire, traffic, action, false)?
@@ -101,7 +118,11 @@ impl Adapter {
         let mut packed = Vec::with_capacity(packed_count);
         packed.extend_from_slice(&controls);
         if packed_count > 12 {
-            packed.extend_from_slice(&self.previous_features);
+            if self.navigation {
+                packed.extend_from_slice(navigation);
+            } else {
+                packed.extend_from_slice(&self.previous_features);
+            }
         }
         Ok(packed)
     }
@@ -130,5 +151,65 @@ impl Adapter {
         self.reset_next = false;
         deadline.remaining()?;
         Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod n16_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_frames_leave_the_next_desire_pulse_intact() {
+        let mut adapter = Adapter::new().unwrap();
+        let warped = vec![0; contract::WARPED_BYTES];
+        let mut pack = |desire, action| adapter.prepare(&warped, desire, [1., 0.], action, false);
+        let mut left = [0.; 8];
+        left[3] = 1.;
+        assert!(pack(left, [f32::NAN, 0.]).is_err());
+        let mut invalid = left;
+        invalid[3] = f32::NAN;
+        assert!(pack(invalid, [0.; 2]).is_err());
+        let first = pack(left, [0.; 2]).unwrap().unwrap();
+        let next = pack(left, [0.; 2]).unwrap().unwrap();
+        assert_eq!((first[3], next[3]), (1., 0.));
+    }
+
+    #[test]
+    fn n16_rejects_a_missing_navigation_vector_before_updating_desire() {
+        let spec = crate::model_spec::ModelSpec::parse(include_bytes!("../data/n16.json")).unwrap();
+        let mut adapter = Adapter::for_spec(&spec).unwrap();
+        let warped = vec![0; contract::WARPED_BYTES];
+        let nav = [0.; crate::model_spec::NAVIGATION_FLOATS];
+        let mut right = [0.; 8];
+        right[4] = 1.;
+        let mut pack = |n| adapter.prepare_session(&warped, right, [1., 0.], [0.; 2], &nav, n);
+        assert!(pack(12).is_err());
+        let full = pack(12 + nav.len()).unwrap();
+        assert_eq!(full[4], 1.);
+    }
+
+    #[test]
+    fn n16_outputs_parse_and_navigation_rides_after_the_scalars() {
+        let spec = crate::model_spec::ModelSpec::parse(include_bytes!("../data/n16.json")).unwrap();
+        let mut adapter = Adapter::for_spec(&spec).unwrap();
+        let warped = vec![0u8; contract::WARPED_BYTES];
+        let mut navigation = [0f32; crate::model_spec::NAVIGATION_FLOATS];
+        navigation[15] = 1.;
+        navigation[46] = 2.5;
+        let packed = adapter
+            .prepare_session(
+                &warped,
+                [0.; 8],
+                [1., 0.],
+                [0.2, 0.],
+                &navigation,
+                12 + crate::model_spec::NAVIGATION_FLOATS,
+            )
+            .unwrap();
+        assert_eq!(packed.len(), 59);
+        assert_eq!(&packed[12..], &navigation);
+        let output = vec![0.01f32; spec.output_count().unwrap()];
+        let deadline = crate::Deadline(crate::now_ns() + 1_000_000_000);
+        adapter.parse(&output, deadline).expect("N16 output parses");
     }
 }

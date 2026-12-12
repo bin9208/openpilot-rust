@@ -35,6 +35,12 @@ impl From<DrivingMode> for i32 {
 }
 
 impl DrivingMode {
+    /// `MyDrivingMode` as stored: outside 1..=4 (a missing or corrupt setting)
+    /// reads as the settings default, Normal. carrot's `DrivingMode(...)`
+    /// raised there and plannerd failed every cycle.
+    pub fn from_setting(value: i32) -> Self {
+        Self::try_from(value).unwrap_or(Self::Normal)
+    }
     pub fn lead_response(self, requested: i32) -> i32 {
         let ceiling = match self {
             Self::Eco => 2,
@@ -79,7 +85,8 @@ pub struct DrivingModeDetector {
 }
 
 impl DrivingModeDetector {
-    fn reset_evidence(&mut self) {
+    pub(crate) fn reset_evidence(&mut self) {
+        self.lead_key = None;
         self.stop_time = 0.;
         self.slow_time = 0.;
         self.recovery_time = 0.;
@@ -92,7 +99,6 @@ impl DrivingModeDetector {
         let dt = input.dt;
         if !input.valid || !dt.is_finite() || dt <= 0. || dt > 0.2 || !input.ego_speed.is_finite() {
             self.reset_evidence();
-            self.lead_key = None;
             return;
         }
         let ego = maximum(0., input.ego_speed);
@@ -118,7 +124,6 @@ impl DrivingModeDetector {
             || lead.d_rel <= 0.
         {
             self.reset_evidence();
-            self.lead_key = None;
             return;
         }
         self.clear_time = 0.;
@@ -173,6 +178,20 @@ impl DrivingModeDetector {
             DrivingMode::Eco
         } else {
             DrivingMode::Normal
+        }
+    }
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use super::DrivingMode;
+
+    #[test]
+    fn an_out_of_range_driving_mode_reads_as_normal() {
+        assert_eq!(DrivingMode::from_setting(1), DrivingMode::Eco);
+        assert_eq!(DrivingMode::from_setting(4), DrivingMode::High);
+        for value in [0, 5, -1] {
+            assert_eq!(DrivingMode::from_setting(value), DrivingMode::Normal);
         }
     }
 }

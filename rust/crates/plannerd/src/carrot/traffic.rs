@@ -1,9 +1,24 @@
 use super::{CarrotPlanner, EventName, Input, TrafficState, XState};
 use crate::{traffic_stop::entry_allowed, Error};
-use openpilot_control_policy::math::{interp, minimum};
+use openpilot_control_policy::math::{interp, maximum, minimum};
+
+/// Frames (20 Hz) a model start sign must last before it releases a stop
+/// that is being approached. carrot released on its first green (0.25 s):
+/// approaching a red light at 40-70 km/h the model's end speed hovered at the
+/// start/stop thresholds, red and green alternated every ~0.5 s, every green
+/// dropped the stop and the car accelerated toward the light until the driver
+/// braked (route 00000cb1, three times). A real green still releases, 1 s later.
+pub(super) const GREEN_RELEASE_FRAMES: u64 = 20;
 
 impl CarrotPlanner {
-    pub(super) fn check_stopping(&mut self, input: &Input<'_>, cruise: f64) -> Result<(), Error> {
+    /// Return whether the horizon suggests starting. The raw speed can
+    /// preserve an existing stop while the filter catches up, never release it.
+    pub(super) fn check_stopping(
+        &mut self,
+        input: &Input<'_>,
+        cruise: f64,
+        resumed: bool,
+    ) -> Result<bool, Error> {
         let velocities = &input.model.velocity.x;
         let last_v = *velocities
             .last()
@@ -15,9 +30,13 @@ impl CarrotPlanner {
             .x
             .last()
             .ok_or(Error::Contract("missing traffic model position"))?;
-        self.velocity_filter.push(last_v);
+        // Resuming detection clears the velocity window in signal_policy.
+        if self.model_updated || resumed {
+            self.velocity_filter.push(last_v);
+        }
         let model_v = self.velocity_filter.mean()?;
-        let start = model_v > 5. || model_v > first_v + 2.;
+        let starts = |speed: f64| speed > 5. || speed > first_v + 2.;
+        let start = starts(model_v);
         let speed_kph = input.car.v_ego * 3.6;
         let stop = if speed_kph < 1. {
             model_x < 20. && model_v < 10.
@@ -41,12 +60,17 @@ impl CarrotPlanner {
         } else {
             false
         };
-        self.stop_sign_count = if stop { self.stop_sign_count + 1 } else { 0 };
-        self.start_sign_count = if start && !stop {
-            self.start_sign_count + 1
-        } else {
-            0
-        };
+        // A changed radar or car observation may still veto a start immediately.
+        if !stop {
+            self.stop_sign_count = 0;
+        } else if self.model_updated || self.stop_sign_count == 0 {
+            self.stop_sign_count = self.stop_sign_count.saturating_add(1);
+        }
+        if !start || stop {
+            self.start_sign_count = 0;
+        } else if self.model_updated {
+            self.start_sign_count = self.start_sign_count.saturating_add(1);
+        }
         self.traffic_state = if self.stop_sign_count > 0 {
             TrafficState::Red
         } else if self.start_sign_count > 4 {
@@ -54,7 +78,7 @@ impl CarrotPlanner {
         } else {
             TrafficState::Off
         };
-        Ok(())
+        Ok(!stop && (start || starts(last_v)))
     }
 
     pub(super) fn transition(
@@ -63,7 +87,7 @@ impl CarrotPlanner {
         cruise: &mut f64,
         stop: [f64; 2],
         stop_model: &mut f64,
-        previous_traffic: TrafficState,
+        (previous_traffic, stop_hold): (TrafficState, bool),
         clock: &mut impl FnMut() -> f64,
     ) -> Result<(), Error> {
         let [stop_raw, stop_rl] = stop;
@@ -73,6 +97,7 @@ impl CarrotPlanner {
             self.user_stop_distance = -1.;
         }
         if self.soft_hold_active > 0 {
+            self.signal_stop_owned = false;
             self.x_state = XState::E2eStopped;
             if matches!(previous_traffic, TrafficState::Off | TrafficState::Red)
                 && self.traffic_state == TrafficState::Green
@@ -95,7 +120,9 @@ impl CarrotPlanner {
                         self.x_state = XState::E2eCruise;
                         self.add_signal_event(EventName::TrafficSignGreen, clock);
                     }
-                    self.stopping_count = self.stopping_count.saturating_sub(1);
+                    if self.model_updated {
+                        self.stopping_count = self.stopping_count.saturating_sub(1);
+                    }
                     *cruise = 0.;
                 }
                 XState::E2eStop => {
@@ -105,14 +132,35 @@ impl CarrotPlanner {
                         self.traffic_starting_count = 200;
                     } else if super::signal::lead_in_stop_range(lead.status, lead.d_rel, stop_raw) {
                         self.x_state = XState::Lead;
-                    } else if self.traffic_state == TrafficState::Green {
+                    } else if self.traffic_state == TrafficState::Green
+                        && self.start_sign_count >= GREEN_RELEASE_FRAMES
+                        && !stop_hold
+                    {
                         self.add_signal_event(EventName::TrafficSignGreen, clock);
                         self.x_state = XState::E2eCruise;
                     } else {
                         self.comfort_brake = minimum(self.comfort_brake, 2.4 * 0.9);
                         let ratio = interp(car.v_ego * 3.6, &[0., 100.], &[1., 0.7])?;
                         let stop = stop_rl * interp(stop_rl, &[0., 50.], &[1., ratio])?;
-                        if stop > 10. {
+                        if stop_hold {
+                            // A green/off frame carries the model's go plan
+                            // (~140 m) into the stop filters for ~1 s. Track
+                            // only frames that plan a stop, so the target
+                            // dead-reckons through them onto the line.
+                            let v = &input.model.velocity.x;
+                            let planned_stop = match (v.first(), v.last()) {
+                                (Some(first), Some(last)) => *last < maximum(3., first * 0.7),
+                                _ => false,
+                            };
+                            let update = self.model_updated && car.v_ego < 3. && planned_stop;
+                            if update && self.actual_stop_distance > 10. {
+                                if let Some(&x) = input.model.position.x.get(31) {
+                                    let hold = x * interp(x, &[0., 50.], &[1., ratio])?;
+                                    self.actual_stop_distance +=
+                                        0.1 * (hold - self.actual_stop_distance);
+                                }
+                            }
+                        } else if self.model_updated && stop > 10. {
                             self.actual_stop_distance = stop;
                         }
                         *stop_model = 0.;
@@ -145,7 +193,9 @@ impl CarrotPlanner {
                     }
                 }
                 XState::Lead | XState::Cruise | XState::E2eCruise | XState::E2eStopPrepare => {
-                    self.traffic_starting_count = self.traffic_starting_count.saturating_sub(1);
+                    if self.model_updated {
+                        self.traffic_starting_count = self.traffic_starting_count.saturating_sub(1);
+                    }
                     if lead.status {
                         self.x_state = XState::Lead;
                     } else if self.traffic_state == TrafficState::Red

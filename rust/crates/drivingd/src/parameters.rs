@@ -64,6 +64,7 @@ pub fn settings(params: &Params) -> Result<Settings, Error> {
         longitudinal_delay: float(params, "LongActuatorDelay")? * 0.01,
         v_ego_stopping: float(params, "VEgoStopping")? * 0.01,
         camera_yaw_trim: float(params, "CameraYawTrimDeg")? * 0.01,
+        jetlink_join_driving: integer(params, "JetlinkJoinDriving")? == 1,
     })
 }
 
@@ -71,7 +72,17 @@ pub fn desire_config(params: &Params) -> Result<Config, Error> {
     Ok(Config {
         need_torque: integer(params, "LaneChangeNeedTorque")?,
         bsd: integer(params, "LaneChangeBsd")?,
+        // default 1: a device that has never saved the setting starts automatically
+        atc_without_bsd: params.get("AtcLaneChangeNoBsd")?.is_none()
+            || integer(params, "AtcLaneChangeNoBsd")? == 1,
         line_check: integer(params, "LaneLineCheck")?,
+        // default 0: on the 12-09 drive the NOO model read "solid" on 70-100 % of
+        // automatic lane change requests and held them (00000d14)
+        noo_line_guard: integer(params, "NooLaneLineGuard")?,
         delay_tenths: float(params, "LaneChangeDelay")?,
+        latched_turn: f64::from(integer(params, "BlinkerLatchedTurn")?) * (1. / 3.6),
+        lever_wait: params
+            .get("LaneChangeLeverWait")?
+            .is_some_and(|value| value == b"1"),
     })
 }

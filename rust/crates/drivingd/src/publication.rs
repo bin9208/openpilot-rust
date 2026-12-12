@@ -4,7 +4,10 @@ use openpilot_cereal::{
     custom_capnp::carrot_man,
     log_capnp::{event, radar_state},
 };
-use openpilot_desire::{helper::DesireHelper, types::Config};
+use openpilot_desire::{
+    helper::DesireHelper,
+    types::{Config, Indicator},
+};
 use openpilot_modeld::{
     action::{self, ActionInputs, PlanActionInput},
     derived_wire::{self, PoseTiming},
@@ -19,12 +22,32 @@ pub struct Publication {
     publish: PublishState,
 }
 
+impl Publication {
+    pub fn new(desire: DesireHelper) -> Self {
+        Self {
+            desire,
+            publish: PublishState::default(),
+        }
+    }
+}
+
 pub struct Sources<'a> {
     pub car: car_state::Reader<'a>,
     pub navigation: carrot_man::Reader<'a>,
+    /// TMAP lane guidance, when a navigation app sends it.
+    pub lane: Option<crate::bus::NavLane>,
+    /// The Carrot recognizer's stop line ahead, metres (md).
+    pub stop_line: Option<f64>,
     pub radar: radar_state::Reader<'a>,
+    /// NOO aux head: solid or yellow line on the left, right (NooLaneLineGuard).
+    pub noo_line_block: [bool; 2],
+    /// NOO aux head: left yellow centre line, right solid edge (turn desire hold),
+    /// None without the head.
+    pub noo_turn_lines: Option<[bool; 2]>,
     pub lateral_active: bool,
     pub live_lateral_delay: f64,
+    /// Freshness-only observer inputs; `valid` is joined with modelV2 here.
+    pub indicator: Indicator,
 }
 
 pub struct Output<'a> {
@@ -36,9 +59,9 @@ pub struct Output<'a> {
 }
 
 pub struct Messages {
-    pub model: Vec<u8>,
-    pub driving: Vec<u8>,
-    pub pose: Vec<u8>,
+    pub model: capnp::message::Builder<capnp::message::HeapAllocator>,
+    pub driving: capnp::message::Builder<capnp::message::HeapAllocator>,
+    pub pose: capnp::message::Builder<capnp::message::HeapAllocator>,
 }
 
 impl Publication {
@@ -82,13 +105,22 @@ impl Publication {
         let event::ModelV2(data) = event.which()? else {
             return Err(Error::Contract("model output event"));
         };
-        let input = wire::desire_input(
+        let mut indicator = sources.indicator;
+        let model_valid = event.get_valid();
+        indicator.valid &= model_valid;
+        indicator.assistant_valid &= model_valid;
+        let mut input = wire::desire_input(
             sources.car,
             data?,
             sources.navigation,
+            sources.lane.as_ref(),
             sources.radar,
             sources.lateral_active,
+            indicator,
         )?;
+        input.navigation.stop_line_m = sources.stop_line;
+        input.navigation.noo_line_block = sources.noo_line_block;
+        input.navigation.noo_turn_lines = sources.noo_turn_lines;
         self.desire.update(&input, config, command)?;
         let event::ModelV2(data) = model.get_root::<event::Builder>()?.which()? else {
             return Err(Error::Contract("model output event"));
@@ -113,7 +145,7 @@ impl Publication {
             },
         )?;
         Ok(Messages {
-            model: capnp::serialize::write_message_to_words(&model),
+            model,
             driving,
             pose,
         })

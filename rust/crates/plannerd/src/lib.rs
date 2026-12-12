@@ -31,6 +31,7 @@ pub mod model;
 pub mod model_decode;
 #[cfg(feature = "native-skip-miri")]
 pub mod native_parameters;
+pub mod noo_signal_stop;
 pub mod number;
 pub mod parameters;
 pub mod path_geometry;
@@ -49,6 +50,7 @@ pub mod radar_decode;
 pub mod runtime;
 pub mod signal;
 pub mod stopping_lead;
+pub mod tesla_traffic_stop;
 pub mod traffic_stop;
 pub mod turn_accel;
 pub mod types;

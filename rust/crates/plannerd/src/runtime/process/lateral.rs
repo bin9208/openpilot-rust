@@ -7,6 +7,7 @@ impl Planner {
     pub(super) fn lateral_step(
         &mut self,
         views: &Views<'_>,
+        decoded: Option<Decoded>,
         parameters: &mut impl Parameters,
         clock: &impl Clock,
         output: &mut impl Output,
@@ -17,20 +18,30 @@ impl Planner {
         let model_age =
             (started - crate::number::timestamp_seconds(model_topic.log_mono_time)?) * 1000.;
         self.model_frame += 1;
-        let decoded = Decoded::read(views)?;
+        let decoded = match decoded {
+            Some(decoded) => decoded,
+            None => Decoded::read(views)?,
+        };
+        let current = state.topic("carrotMan")?.fresh(started, 1.);
         let warning = self.lateral.update(
             lateral_planner::Input {
                 car: &decoded.car,
                 model: &decoded.model,
                 curvature: f64::from(views.controls()?.get_curvature()),
-                curve_speed: decoded.curve_speed,
-                atc_active: self.carrot.atc_active,
+                curve_speed: if current { decoded.curve_speed } else { 0. },
+                atc_active: current && self.carrot.atc_active,
+                center_to_front_ratio: match state.topic("liveParameters")?.event()?.which() {
+                    Ok(openpilot_cereal::log_capnp::event::LiveParameters(Ok(live))) => {
+                        f64::from(live.get_center_to_front_ratio())
+                    }
+                    _ => 0.,
+                },
             },
             parameters,
             &mut || clock.monotonic(),
         )?;
         if warning {
-            output.warning("Lateral mpc - nan: True".into())?;
+            output.warning("Lateral MPC reset after an invalid solution".into())?;
         }
         let bytes = publication::lateral(
             &self.lateral,
