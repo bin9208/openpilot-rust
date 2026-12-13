@@ -7,7 +7,10 @@
 //!
 //! Screen checks: `HUD_GEAR=P|R` (onroad P/R screens), `HUD_INDICATOR`
 //! (automatic-indicator line), `HUD_VNAVI` (stock-navi curve and fork),
-//! `HUD_WEATHER` (parked-screen weather; run with `EV6_WEATHER_NO_FETCH=1`).
+//! `HUD_WEATHER` (parked-screen weather; run with `EV6_WEATHER_NO_FETCH=1`),
+//! `HUD_NAVI_MEDIA` (navigation map video over 0x4001: comma-format pieces of
+//! `carrotNaviMedia` events into a decoder that answers as the phone's
+//! `MediaCodec` does, so all but the hardware decode runs as on the phone).
 #![allow(clippy::cast_precision_loss)] // log clocks as seconds, as the comma does
 use base64::{engine::general_purpose::STANDARD, Engine};
 use capnp::{message::ReaderOptions, serialize};
@@ -61,7 +64,11 @@ fn patched(raw: &[u8], name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>
         event::CarState(car) => {
             let mut car = car?;
             let reverse = gear.as_deref() == Some("R");
-            car.set_gear_shifter(if reverse { GearShifter::Reverse } else { GearShifter::Park });
+            car.set_gear_shifter(if reverse {
+                GearShifter::Reverse
+            } else {
+                GearShifter::Park
+            });
             if reverse {
                 car.set_v_ego(1.2);
                 car.set_steering_angle_deg(120.0);
@@ -92,17 +99,22 @@ fn base_params() -> Map<String, Value> {
     }
     if std::env::var_os("HUD_CAMERA_JPEG").is_some() {
         // Road camera behind the cluster, as a comma with it switched on.
-        params.insert("ClusterHudCameraViewMode".into(), json!(STANDARD.encode("2")));
+        params.insert(
+            "ClusterHudCameraViewMode".into(),
+            json!(STANDARD.encode("2")),
+        );
     }
     if std::env::var_os("HUD_WEATHER").is_some() {
-        openpilot_cluster::renderer::gear_weather_preview(openpilot_cluster::renderer::GearWeather {
-            kind: "partly".into(),
-            label: "오늘 비 40%".into(),
-            temp: 18.0,
-            max: Some(21.0),
-            min: Some(12.0),
-            dust: Some(1),
-        });
+        openpilot_cluster::renderer::gear_weather_preview(
+            openpilot_cluster::renderer::GearWeather {
+                kind: "partly".into(),
+                label: "오늘 비 40%".into(),
+                temp: 18.0,
+                max: Some(21.0),
+                min: Some(12.0),
+                dust: Some(1),
+            },
+        );
     }
     params
 }
@@ -124,12 +136,17 @@ fn service(reader: event::Reader<'_>) -> Option<String> {
 fn snapshot(latest: &BTreeMap<String, Latest>, params: &Map<String, Value>, now: u64) -> Vec<u8> {
     let sent = now as f64 / 1e9;
     // HUD_CAMERA_JPEG: a 384x240 JPEG sent as the road camera preview.
-    let cameras = std::env::var("HUD_CAMERA_JPEG").ok().and_then(|path| std::fs::read(path).ok()).map_or_else(
-        || json!({}),
-        |jpeg| json!({"road": {"width": 384, "height": 240, "frame": now / 50_000_000,
+    let cameras = std::env::var("HUD_CAMERA_JPEG")
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .map_or_else(
+            || json!({}),
+            |jpeg| {
+                json!({"road": {"width": 384, "height": 240, "frame": now / 50_000_000,
             "time": sent - 0.02, "source_width": 1344, "source_height": 760,
-            "capture_time": sent - 0.05, "jpeg": STANDARD.encode(jpeg)}}),
-    );
+            "capture_time": sent - 0.05, "jpeg": STANDARD.encode(jpeg)}})
+            },
+        );
     let (mut events, mut received, mut mono, mut valid, mut alive) =
         (Map::new(), Map::new(), Map::new(), Map::new(), Map::new());
     for name in SERVICES {
@@ -145,7 +162,10 @@ fn snapshot(latest: &BTreeMap<String, Latest>, params: &Map<String, Value>, now:
         mono.insert(name.into(), json!(item.mono));
         valid.insert(name.into(), json!(item.valid));
         // Snapshot alive: seen within the last two seconds of log time.
-        alive.insert(name.into(), json!(now.saturating_sub(item.mono) < 2_000_000_000));
+        alive.insert(
+            name.into(),
+            json!(now.saturating_sub(item.mono) < 2_000_000_000),
+        );
     }
     serde_json::to_vec(&json!({
         "version": 1,
@@ -179,10 +199,116 @@ fn snapshot(latest: &BTreeMap<String, Latest>, params: &Map<String, Value>, now:
     .expect("snapshot JSON")
 }
 
+/// The comma's `hud::navi` side: `carrotNaviMedia` events for `render:map_main`
+/// (config, then access units, keyframe first) in `<QQII` pieces.
+#[derive(Default)]
+struct NaviFeed {
+    event: u64,
+    stream: u64,
+}
+impl NaviFeed {
+    fn media(&mut self, message_type: u8, keyframe: bool, payload: &[u8]) -> Vec<u8> {
+        let mut builder = capnp::message::Builder::new_default();
+        let mut root = builder.init_root::<event::Builder<'_>>();
+        root.set_log_mono_time(1);
+        let mut media = root.init_carrot_navi_media();
+        media.set_schema_version(1);
+        media.set_session_id("host-session");
+        media.set_kind("render");
+        media.set_name("map_main");
+        self.stream += 1;
+        media.set_sequence(self.stream);
+        media.set_present(true);
+        media.set_message_type(message_type);
+        media.set_format_or_reason(3);
+        media.set_flags(u16::from(keyframe));
+        media.set_width(960);
+        media.set_height(540);
+        media.set_payload(payload);
+        serialize::write_message_to_words(&builder)
+    }
+    fn send(&mut self, hud: &mut RemoteHud, raw: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        self.event += 1;
+        let total = u32::try_from(raw.len())?;
+        for (index, chunk) in raw.chunks(32 * 1024).enumerate() {
+            let mut packet = Vec::with_capacity(24 + chunk.len());
+            packet.extend(7_u64.to_le_bytes());
+            packet.extend(self.event.to_le_bytes());
+            packet.extend(u32::try_from(index * 32 * 1024)?.to_le_bytes());
+            packet.extend(total.to_le_bytes());
+            packet.extend(chunk);
+            hud.feed_navi(&packet)?;
+        }
+        Ok(())
+    }
+    fn burst(
+        &mut self,
+        hud: &mut RemoteHud,
+        units: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for _ in 0..units {
+            let first = self.stream == 0;
+            if first {
+                let config = self.media(2, true, &[0, 0, 0, 1, 0x67, 1, 2, 3]);
+                self.send(hud, &config)?;
+            }
+            let unit = self.media(
+                3,
+                first,
+                &[0, 0, 0, 1, if first { 0x65 } else { 0x41 }, 9, 9, 9],
+            );
+            self.send(hud, &unit)?;
+        }
+        Ok(())
+    }
+}
+
+/// Answers as `cluster-phone`'s `MediaCodec`: one picture per access unit,
+/// stamped with the access unit's sequence (the `AImage` timestamp), I420.
+fn fake_media_codec() -> openpilot_cluster::media::decoder::Factory {
+    use openpilot_cluster::media::decoder::{DecodedFrame, Decoder};
+    struct Fake;
+    impl Decoder for Fake {
+        fn decode(
+            &mut self,
+            _packet: &[u8],
+            sequence: u64,
+            width: i64,
+            height: i64,
+        ) -> Result<Option<DecodedFrame>, String> {
+            let columns = usize::try_from(width).map_err(|error| error.to_string())?;
+            let rows = usize::try_from(height).map_err(|error| error.to_string())?;
+            let shift = usize::try_from(sequence % 64).unwrap_or(0) * 4;
+            let luma: Vec<u8> = (0..columns * rows)
+                .map(|index| {
+                    let level = ((index % columns + shift) / 4 + (index / columns) / 4) % 200 + 30;
+                    u8::try_from(level).unwrap_or(0)
+                })
+                .collect();
+            let chroma = (columns / 2) * (rows / 2);
+            let (blue, red) = (vec![90_u8; chroma], vec![170_u8; chroma]);
+            Ok(Some(DecodedFrame {
+                width,
+                height,
+                planes: Some([luma.into(), blue.into(), red.into()]),
+                strides: Some([width, width / 2, width / 2]),
+                hardware: None,
+                sequence: Some(sequence),
+            }))
+        }
+        fn reset(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    std::sync::Arc::new(|| Ok(Box::new(Fake) as Box<dyn Decoder>))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let [_, rlog, root, out, rest @ ..] = args.as_slice() else {
-        return Err("usage: <rlog> <asset root> <out dir> [start s] [frames] [width] [height]".into());
+        return Err(
+            "usage: <rlog> <asset root> <out dir> [start s] [frames] [width] [height]".into(),
+        );
     };
     let start: f64 = rest.first().map_or(Ok(30.0), |v| v.parse())?;
     let frames: usize = rest.get(1).map_or(Ok(5), |v| v.parse())?;
@@ -208,7 +334,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let raw = &data[data.len() - before..data.len() - slice.len()];
         let reader: event::Reader<'_> = message.get_root()?;
         let mono = reader.get_log_mono_time();
-        let Some(name) = service(reader) else { continue };
+        let Some(name) = service(reader) else {
+            continue;
+        };
         if name == "initData" {
             // Stamped at logger start, before the segment's first events.
             continue;
@@ -247,7 +375,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
     }
-    println!("{} snapshots, last {} bytes, services {:?}", snapshots.len(), snapshots.last().map_or(0, Vec::len), latest.keys().collect::<Vec<_>>());
+    println!(
+        "{} snapshots, last {} bytes, services {:?}",
+        snapshots.len(),
+        snapshots.last().map_or(0, Vec::len),
+        latest.keys().collect::<Vec<_>>()
+    );
 
     let mut hud = RemoteHud::new(
         std::path::Path::new(root),
@@ -256,8 +389,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         height,
     )?;
     hud.open()?;
+    let navi_media = std::env::var_os("HUD_NAVI_MEDIA").is_some();
+    if navi_media {
+        hud.attach_navi(fake_media_codec());
+    }
+    let mut navi = NaviFeed::default();
     for (index, payload) in snapshots.iter().enumerate() {
         hud.feed(payload)?;
+        if navi_media {
+            navi.burst(&mut hud, 5)?;
+            // The decode worker runs on its own thread.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
         let png = hud.render_png(9 * 3600)?;
         let path = out.join(format!("frame_{index:02}.png"));
         std::fs::write(&path, png)?;
