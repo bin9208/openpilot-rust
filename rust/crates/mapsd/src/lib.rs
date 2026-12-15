@@ -6,6 +6,7 @@ pub mod heading;
 pub mod noo;
 pub mod output;
 pub mod pmtiles;
+pub mod policy;
 pub mod preview;
 #[cfg(feature = "native")]
 pub mod remote;

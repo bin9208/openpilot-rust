@@ -14,6 +14,7 @@ use openpilot_mapsd::{
     display,
     heading::FusedHeading,
     output::{self, Map, DEMAND_PATH, MAP_BYTES},
+    policy::map_retry_policy,
     preview,
     remote::{Archive, Mapbox},
     renderer::{MapRenderer, Position},
@@ -169,6 +170,11 @@ fn store_root() -> PathBuf {
     }
 }
 
+fn tile_store(config: &TileConfig) -> Result<HybridTiles<Source>, Error> {
+    let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
+    HybridTiles::new(&store_root(), config.connect(), clock)
+}
+
 /// What the shared parked-position fusion (`openpilot_navd::position`) reads,
 /// as mapsd.py's SubMaster gives it.
 fn sample(sub: &SubMaster, now: f64) -> Sample {
@@ -279,6 +285,19 @@ fn demand(params: &openpilot_params::Params) -> bool {
         || preview::fresh(Path::new(preview::WEB_DEMAND_PATH))
 }
 
+/// mapsd.py's map failure: count it, back off per `map_retry_policy` and say
+/// whether the decoded tiles and the tile source must be rebuilt.
+fn map_failed(error: &Error, what: &str, failures: &mut u32, retry_at: &mut f64) -> bool {
+    *failures += 1;
+    let (delay, reset) = map_retry_policy(error, *failures);
+    eprintln!(
+        "mapsd: {what} unavailable ({error}); retry in {delay:.0} seconds, \
+         failures={failures}, reset={reset}"
+    );
+    *retry_at = monotonic() + delay;
+    reset
+}
+
 /// The map panel's downloads on their own thread (it inherits the little
 /// cores and nice 15). The loop only says where the car is and which style
 /// the panel wants; None stops the downloads.
@@ -367,8 +386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut renderer = MapRenderer::default();
     let mut config = TileConfig::read(&params);
-    let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
-    let mut tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
+    let mut tiles = tile_store(&config)?;
     let mut coordinates = Vec::new();
     let mut route_id = 0u64;
     let mut selection = RouteSelection::default();
@@ -385,6 +403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (0f64, false, 0f64, 0f64);
     let (mut car_heading, mut route_align, mut imu_heading) = (true, false, false);
     let mut fused = FusedHeading::default();
+    let mut map_failures = 0u32;
     let out = Path::new(output::PATH);
     let preview_dir = Path::new(preview::PREVIEW_PATH)
         .parent()
@@ -398,11 +417,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if current != config {
                 config = current;
                 panel.set_token(&config);
-                let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
-                tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
+                tiles = tile_store(&config)?;
                 // Decoded roads and cached gaps belong to the previous source.
                 renderer = MapRenderer::default();
                 retry_at = 0.;
+                map_failures = 0;
                 next_render = 0.;
             }
         }
@@ -495,6 +514,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if ready && now >= retry_at {
             let fix = fix.expect("ready");
+            if map_failures > 0 {
+                tiles.retry_remote();
+            }
             let advance = fix.speed * (now - fix.time).max(0.);
             let tracker = tracker.as_mut().expect("ready");
             match tracker.update_pose(fix.longitude, fix.latitude, advance, 50.) {
@@ -531,11 +553,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             map.valid = true;
                             map.image = result.image;
                             reason = "ready";
+                            map_failures = 0;
                         }
                         Ok(_) => reason = "tiles",
                         Err(error) => {
-                            eprintln!("mapsd: map unavailable; retry in 30 seconds: {error}");
-                            retry_at = monotonic() + 30.;
+                            if map_failed(&error, "map", &mut map_failures, &mut retry_at) {
+                                renderer = MapRenderer::default();
+                                tiles = tile_store(&config)?;
+                            }
                         }
                     }
                 }
