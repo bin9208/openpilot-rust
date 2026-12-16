@@ -8,7 +8,9 @@
 use crate::{
     live,
     models::ClusterUiState,
-    renderer::{CaptureOptions, ClusterUiRenderer, Options, RenderedFrame, StatsProvider, SystemStats},
+    renderer::{
+        CaptureOptions, ClusterUiRenderer, Options, RenderedFrame, StatsProvider, SystemStats,
+    },
     runtime_preferences::{Reader, Snapshot},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -75,6 +77,8 @@ pub struct RemoteHud {
     /// The comma's CPU, memory and disk for the system panel (`hud.py`'s
     /// `VehicleSystemStats`), not this phone's.
     stats: std::sync::Arc<std::sync::Mutex<SystemStats>>,
+    /// When the navigation media summary next goes to the log.
+    next_navi_log: f64,
 }
 
 /// The system panel's figures from the comma's `deviceState`.
@@ -145,7 +149,10 @@ impl RemoteHud {
         // snapshot and the weather cache sits beside the mirrored params.
         openpilot_ui_core::indicator_display::set_remote(None);
         crate::renderer::gear_weather_cache(
-            params_dir.parent().unwrap_or(params_dir).join("ev6_weather_cache.json"),
+            params_dir
+                .parent()
+                .unwrap_or(params_dir)
+                .join("ev6_weather_cache.json"),
         );
         let stats = std::sync::Arc::default();
         renderer.set_stats_provider(Box::new(CommaStats(std::sync::Arc::clone(&stats))));
@@ -167,13 +174,15 @@ impl RemoteHud {
             indicator: None,
             signal: None,
             stats,
+            next_navi_log: 0.0,
         })
     }
 
     /// Shows the comma's navigation media (0x4001, `carrot_navi_v1`), with
     /// `decoder` for its H.264 map video.
     pub fn attach_navi(&mut self, decoder: crate::media::decoder::Factory) {
-        self.input.attach_media(crate::media::MediaInput::remote(decoder));
+        self.input
+            .attach_media(crate::media::MediaInput::remote(decoder));
     }
 
     /// One 0x4001 piece from the comma; whole events reach the media input.
@@ -267,14 +276,77 @@ impl RemoteHud {
             self.input.subscriber.state.mirror(&[])?;
         }
         let mut state = self.input.project_at(now)?;
+        self.log_navi(&state, now);
         self.renderer.set_utc_offset(Some(utc_offset_seconds));
         self.adorn(&mut state, now, utc_offset_seconds);
         Ok(state)
     }
 
+    /// Every 10 s while navigation media is attached: what the navigation
+    /// panel has to draw (the panel's branch follows from these), the
+    /// pictures uploaded or rejected, and the comma's `carrotNavi` items.
+    fn log_navi(&mut self, state: &ClusterUiState, now: f64) {
+        if now < self.next_navi_log {
+            return;
+        }
+        let Some(dashboard) = state.navi_dashboard.as_ref() else {
+            return;
+        };
+        self.next_navi_log = now + 10.0;
+        let media = dashboard
+            .media
+            .iter()
+            .map(|frame| {
+                format!(
+                    "{}#{}{} {} {}x{}",
+                    frame.key,
+                    frame.sequence,
+                    if frame.present { "" } else { " absent" },
+                    frame.mime,
+                    frame.width,
+                    frame.height
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let navi = state.navi_live.as_ref().map_or_else(
+            || "none".to_owned(),
+            |navi| {
+                format!(
+                    "current {} next {} lane {} speed {} route {} status {}",
+                    navi.current.is_some(),
+                    navi.next.is_some(),
+                    navi.lane_current.is_some(),
+                    navi.speed.is_some(),
+                    navi.route.is_some(),
+                    navi.status.is_some()
+                )
+            },
+        );
+        let dropped = self
+            .input
+            .media_mut()
+            .map_or(0, |media| media.dropped_decode_requests());
+        let (uploaded, rejected) = crate::renderer::navi_media_counters();
+        eprintln!(
+            "carrot_hud: navi connected {} received {} map age {:?} ms stalled {} error {:?} \
+             media [{media}] decode dropped {dropped} pictures uploaded {uploaded} rejected {rejected} \
+             carrotNavi {navi} clock shift {:.1} s",
+            dashboard.connected,
+            dashboard.received_count,
+            dashboard.map_frame_age_ms,
+            dashboard.map_stream_stalled,
+            dashboard.error,
+            self.input.navigation_clock_shift(),
+        );
+    }
+
     fn apply(&mut self, pending: Pending) -> Result<()> {
         let Pending { received, record } = pending;
-        let sent = record.get("sent").and_then(Value::as_f64).unwrap_or(received);
+        let sent = record
+            .get("sent")
+            .and_then(Value::as_f64)
+            .unwrap_or(received);
         let shift = received - sent;
         if let Some(Value::Object(params)) = record.get("params") {
             self.write_params(params)?;
@@ -290,7 +362,12 @@ impl RemoteHud {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let empty = Map::new();
-        let section = |name: &str| record.get(name).and_then(Value::as_object).unwrap_or(&empty);
+        let section = |name: &str| {
+            record
+                .get(name)
+                .and_then(Value::as_object)
+                .unwrap_or(&empty)
+        };
         let (events, valid, alive, times, mono) = (
             section("events"),
             section("valid"),
@@ -306,7 +383,8 @@ impl RemoteHud {
                 continue;
             }
             let generation = mono.get(name).and_then(Value::as_u64).unwrap_or(0);
-            let fresh = events.contains_key(name) && self.generations.get(name) != Some(&generation);
+            let fresh =
+                events.contains_key(name) && self.generations.get(name) != Some(&generation);
             let bytes = if fresh {
                 let text = events[name]
                     .as_str()
@@ -337,6 +415,8 @@ impl RemoteHud {
                 }
             })
             .collect();
+        // carrotNavi's item receive times are the comma's clock.
+        self.input.set_navigation_clock_shift(shift);
         self.input.subscriber.state.mirror(&entries)?;
         if let Some(stats) = names
             .iter()
@@ -401,7 +481,9 @@ impl RemoteHud {
         let mut record = value["record"].clone();
         let key = (
             record["session"].as_str().map(str::to_owned),
-            record["timestamp"].as_f64().filter(|stamp| stamp.is_finite()),
+            record["timestamp"]
+                .as_f64()
+                .filter(|stamp| stamp.is_finite()),
             record["frame_id"].as_u64(),
         );
         let (Some(session), Some(timestamp), Some(frame)) = key else {
@@ -429,7 +511,9 @@ impl RemoteHud {
                 continue;
             }
             let Some(text) = value.as_str() else { continue };
-            let Ok(bytes) = STANDARD.decode(text) else { continue };
+            let Ok(bytes) = STANDARD.decode(text) else {
+                continue;
+            };
             if openpilot_params::metadata(key).is_none() {
                 continue;
             }
@@ -457,8 +541,7 @@ impl RemoteHud {
     }
 
     fn refresh_preferences(&mut self) -> Result<()> {
-        let preferences =
-            Reader::new(Some(Params::for_runtime_at(&self.params_dir)?)).snapshot();
+        let preferences = Reader::new(Some(Params::for_runtime_at(&self.params_dir)?)).snapshot();
         self.renderer.set_theme_mode(preferences.theme);
         self.renderer.set_screen_mode(preferences.screen_mode);
         self.renderer.set_panel_layout(preferences.panel_layout);

@@ -6,7 +6,7 @@ mod traffic;
 use super::projection::Data;
 use crate::models::{NaviCrossroadInfo, NaviItemMeta, NaviLiveState};
 use capnp::dynamic_value::Reader;
-pub use freshness::fresh_carrot_navi;
+pub use freshness::{fresh_carrot_navi, shift_carrot_navi_clock};
 
 #[must_use]
 pub fn parse_carrot_navi(

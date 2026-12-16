@@ -1,5 +1,42 @@
 use crate::models::{NaviItemMeta, NaviLiveState};
 
+/// `state` with every item's receive time moved by `shift` seconds: from the
+/// publisher's monotonic clock (the comma's `receivedMonoTimeNanos`) to this
+/// device's, for a phone HUD that mirrors the comma's `carrotNavi`.
+#[must_use]
+pub fn shift_carrot_navi_clock(mut state: NaviLiveState, shift: f64) -> NaviLiveState {
+    let moved = |meta: &mut NaviItemMeta| meta.received_mono_s += shift;
+    if let Some(item) = &mut state.vehicle {
+        moved(&mut item.meta);
+    }
+    for item in [&mut state.current, &mut state.next].into_iter().flatten() {
+        moved(&mut item.meta);
+    }
+    for item in state.lane_current.iter_mut().chain(&mut state.lane_ahead) {
+        moved(&mut item.meta);
+    }
+    if let Some(item) = &mut state.speed {
+        moved(&mut item.meta);
+    }
+    if let Some(meta) = state
+        .traffic_light
+        .as_mut()
+        .and_then(|item| item.meta.as_mut())
+    {
+        moved(meta);
+    }
+    if let Some(item) = &mut state.crossroad {
+        moved(&mut item.meta);
+    }
+    if let Some(item) = &mut state.route {
+        moved(&mut item.meta);
+    }
+    if let Some(item) = &mut state.status {
+        moved(&mut item.meta);
+    }
+    state
+}
+
 fn fresh<T: Clone>(
     item: Option<&T>,
     meta: impl Fn(&T) -> Option<&NaviItemMeta>,
@@ -93,4 +130,50 @@ pub fn fresh_carrot_navi(state: Option<&NaviLiveState>, now: f64) -> (Option<Nav
         || result.route.is_some()
         || result.status.is_some();
     (present.then_some(result), next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{NaviGuidanceInfo, NaviTrafficLightInfo};
+
+    #[test]
+    fn comma_receive_times_live_in_the_phone_clock_once_shifted() {
+        // The comma has been up 100 s, the phone 100000 s.
+        let meta = NaviItemMeta {
+            sequence: 1,
+            source_timestamp_ms: 0,
+            received_mono_s: 100.0,
+        };
+        let state = NaviLiveState {
+            current: Some(NaviGuidanceInfo {
+                meta: meta.clone(),
+                ..Default::default()
+            }),
+            traffic_light: Some(NaviTrafficLightInfo {
+                meta: Some(meta),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let now = 100_002.0;
+        let (unshifted, _) = fresh_carrot_navi(Some(&state), now);
+        assert!(unshifted
+            .as_ref()
+            .and_then(|v| v.current.as_ref())
+            .is_none());
+        let shifted = shift_carrot_navi_clock(state, 99_900.0);
+        let (fresh, next) = fresh_carrot_navi(Some(&shifted), now);
+        let fresh = fresh.expect("state");
+        let close = |value: f64, want: f64| (value - want).abs() < 1e-9;
+        assert!(close(
+            fresh.current.expect("current").meta.received_mono_s,
+            100_000.0
+        ));
+        assert!(fresh
+            .traffic_light
+            .and_then(|v| v.meta)
+            .is_some_and(|m| close(m.received_mono_s, 100_000.0)));
+        assert!(close(next, 100_006.0));
+    }
 }

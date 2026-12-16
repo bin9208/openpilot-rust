@@ -153,6 +153,17 @@ impl Input {
     pub fn attach_media(&mut self, media: crate::media::MediaInput) {
         self.media = Some(media);
     }
+    /// Seconds from the `carrotNavi` publisher's monotonic clock to this
+    /// device's (a phone HUD mirroring the comma; 0 on the comma itself).
+    pub fn set_navigation_clock_shift(&mut self, shift: f64) {
+        if shift.is_finite() {
+            self.navigation.clock_shift = shift;
+        }
+    }
+    #[must_use]
+    pub fn navigation_clock_shift(&self) -> f64 {
+        self.navigation.clock_shift
+    }
     /// The attached navigation media, to feed it from elsewhere (phone HUD).
     pub fn media_mut(&mut self) -> Option<&mut crate::media::MediaInput> {
         self.media.as_mut()

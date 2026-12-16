@@ -4,15 +4,22 @@ use num_traits::ToPrimitive;
 
 pub(super) struct Navigation {
     pub state: Option<NaviLiveState>,
+    /// The parsed state in the publisher's clock (`state` before the shift).
+    source: Option<NaviLiveState>,
     generation: Option<u64>,
     next_expiry: f64,
+    /// Seconds from the publisher's monotonic clock to this device's: 0 on
+    /// the comma, the snapshot's offset on a phone HUD.
+    pub clock_shift: f64,
 }
 impl Default for Navigation {
     fn default() -> Self {
         Self {
             state: None,
+            source: None,
             generation: None,
             next_expiry: f64::INFINITY,
+            clock_shift: 0.0,
         }
     }
 }
@@ -23,7 +30,13 @@ impl Navigation {
             return;
         }
         self.generation = generation;
-        self.state = navigation::parse_carrot_navi(data.0, now, self.state.as_ref());
+        // Receive times are the publisher's; parse in its clock, then move them.
+        self.source =
+            navigation::parse_carrot_navi(data.0, now - self.clock_shift, self.source.as_ref());
+        self.state = self
+            .source
+            .clone()
+            .map(|state| navigation::shift_carrot_navi_clock(state, self.clock_shift));
         (self.state, self.next_expiry) = navigation::fresh_carrot_navi(self.state.as_ref(), now);
     }
     fn fresh(&mut self, now: f64) {
@@ -172,4 +185,68 @@ pub(super) fn initial_projection() -> Projection {
     let mut projection = Projection::default();
     projection.set_onroad(false);
     projection
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Input;
+    use openpilot_cereal::log_capnp::event;
+    use openpilot_messaging::state::Mirror;
+
+    /// A connected `carrotNavi` with a current turn received at `received`
+    /// seconds of the comma's monotonic clock.
+    fn carrot_navi(received: f64) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut root = message.init_root::<event::Builder<'_>>();
+        root.set_valid(true);
+        let mut navi = root.init_carrot_navi();
+        navi.set_schema_version(1);
+        navi.set_generation(1);
+        navi.set_session_id("s25");
+        navi.set_connected(true);
+        let mut current = navi.init_guidance_current();
+        current.set_distance_m(150);
+        current.set_turn_type(12);
+        let mut meta = current.init_meta();
+        meta.set_present(true);
+        meta.set_sequence(1);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        meta.set_received_mono_time_nanos((received * 1e9) as u64);
+        capnp::serialize::write_message_to_words(&message)
+    }
+
+    fn current_turn_at(shift: f64, comma_now: f64, phone_now: f64) -> bool {
+        let mut input = Input::detached(0.0).expect("input");
+        input.set_navigation_clock_shift(shift);
+        let bytes = carrot_navi(comma_now);
+        input
+            .subscriber
+            .state
+            .mirror(&[Mirror {
+                name: "carrotNavi",
+                event: Some(&bytes),
+                valid: true,
+                alive: true,
+                receive_time: phone_now,
+                log_mono_time: 1,
+            }])
+            .expect("mirror");
+        let state = input.project_at(phone_now).expect("state");
+        state
+            .navi_live
+            .is_some_and(|navi| navi.current.is_some_and(|turn| turn.distance_m == 150))
+    }
+
+    #[test]
+    fn phone_hud_keeps_the_commas_navigation_items() {
+        // The comma has been up 120 s, the phone 86400 s.
+        let (comma, phone) = (120.0, 86_400.0);
+        assert!(
+            !current_turn_at(0.0, comma, phone),
+            "unshifted: expired at once"
+        );
+        assert!(current_turn_at(phone - comma, comma, phone));
+        // On the comma itself (no shift) the item is as fresh as ever.
+        assert!(current_turn_at(0.0, comma, comma));
+    }
 }

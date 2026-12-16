@@ -19,8 +19,9 @@ typedef struct {
   int width, height;
   // Pictures released to the reader that have not been taken yet.
   int pending;
-  // Access units queued and pictures copied out, for the log.
-  long queued, pictures;
+  // Access units queued, pictures taken from the reader, pictures copied
+  // out and pictures whose planes could not be read, for the log.
+  long queued, pictures, copied, rejected;
 } carrot_h264;
 
 static void report(char *error, size_t capacity, const char *what, int code) {
@@ -101,23 +102,61 @@ carrot_h264 *carrot_h264_new(int width, int height, char *error, size_t capacity
   return decoder;
 }
 
-static void copy_plane(uint8_t *out, int width, int height, const uint8_t *data, int length, int row_stride,
-                       int pixel_stride, int left, int top) {
+static void copy_plane(uint8_t *out, int out_stride, int width, int height, const uint8_t *data, int length,
+                       int row_stride, int pixel_stride, int left, int top) {
   for (int row = 0; row < height; row++) {
     long start = (long)(top + row) * row_stride + (long)left * pixel_stride;
     long end = start + (long)(width - 1) * pixel_stride;
+    uint8_t *target = out + (long)row * out_stride;
     if (start < 0 || end >= length) {
-      memset(out + (long)row * width, 128, (size_t)width);
+      memset(target, 128, (size_t)width);
       continue;
     }
     const uint8_t *source = data + start;
-    uint8_t *target = out + (long)row * width;
     if (pixel_stride == 1) {
       memcpy(target, source, (size_t)width);
     } else {
       for (int column = 0; column < width; column++) target[column] = source[(long)column * pixel_stride];
     }
   }
+}
+
+// What the first picture looked like: a crop, stride or format the copy does
+// not expect shows here (the map stays empty while pictures are decoded).
+static void describe(carrot_h264 *decoder, AImage *image, AImageCropRect crop, int64_t stamp) {
+  int32_t width = 0, height = 0, format = 0;
+  AImage_getWidth(image, &width);
+  AImage_getHeight(image, &height);
+  AImage_getFormat(image, &format);
+  char planes[256] = "";
+  size_t used = 0;
+  for (int plane = 0; plane < 3; plane++) {
+    uint8_t *data = NULL;
+    int length = 0, row_stride = 0, pixel_stride = 0;
+    AImage_getPlaneData(image, plane, &data, &length);
+    AImage_getPlaneRowStride(image, plane, &row_stride);
+    AImage_getPlanePixelStride(image, plane, &pixel_stride);
+    int written = snprintf(planes + used, sizeof(planes) - used, " [%d: row %d pixel %d bytes %d%s]", plane,
+                           row_stride, pixel_stride, length, data ? "" : " no data");
+    if (written > 0 && (size_t)written < sizeof(planes) - used) used += (size_t)written;
+  }
+  long luma = -1;
+  uint8_t *y = NULL;
+  int y_length = 0, y_stride = 0;
+  if (AImage_getPlaneData(image, 0, &y, &y_length) == AMEDIA_OK && y &&
+      AImage_getPlaneRowStride(image, 0, &y_stride) == AMEDIA_OK && y_stride > 0) {
+    long row = (long)(crop.top + (crop.bottom - crop.top) / 2) * y_stride;
+    long sum = 0, count = 0;
+    for (int column = crop.left; column < crop.right && row + column < y_length; column += 8, count++) {
+      sum += y[row + column];
+    }
+    if (count) luma = sum / count;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "carrot_hud",
+                      "navi H.264 first picture: image %dx%d format 0x%x crop %d,%d-%d,%d (want %dx%d) "
+                      "timestamp %lld ns, middle row luma %ld,%s",
+                      width, height, format, crop.left, crop.top, crop.right, crop.bottom, decoder->width,
+                      decoder->height, (long long)stamp, luma, planes);
 }
 
 // The newest picture into I420 planes of the configured size. 1: a picture,
@@ -133,19 +172,22 @@ static int take(carrot_h264 *decoder, int wait_ms, uint8_t *y, uint8_t *u, uint8
   if (status != AMEDIA_OK || !image) return 0;
   decoder->pending = 0;
   decoder->pictures++;
-  if (decoder->pictures == 1 || decoder->pictures % 1000 == 0) {
-    __android_log_print(ANDROID_LOG_INFO, "carrot_hud", "navi H.264 picture %ld after %ld access units",
-                        decoder->pictures, decoder->queued);
-  }
   AImageCropRect crop = {0, 0, decoder->width, decoder->height};
   AImage_getCropRect(image, &crop);
+  int64_t stamp = 0;
+  AImage_getTimestamp(image, &stamp);
+  if (decoder->pictures == 1) describe(decoder, image, crop, stamp);
+  *sequence = (uint64_t)(stamp / 1000);
+  // A crop other than the stream's size: copy what fits, pad the rest.
   int width = crop.right - crop.left, height = crop.bottom - crop.top;
   if (width > decoder->width) width = decoder->width;
   if (height > decoder->height) height = decoder->height;
-  int64_t stamp = 0;
-  AImage_getTimestamp(image, &stamp);
-  *sequence = (uint64_t)(stamp / 1000);
-  int ok = width == decoder->width && height == decoder->height;
+  int ok = width >= 2 && height >= 2;
+  if (ok && (width != decoder->width || height != decoder->height)) {
+    memset(y, 16, (size_t)decoder->width * (size_t)decoder->height);
+    memset(u, 128, (size_t)(decoder->width / 2) * (size_t)(decoder->height / 2));
+    memset(v, 128, (size_t)(decoder->width / 2) * (size_t)(decoder->height / 2));
+  }
   for (int plane = 0; ok && plane < 3; plane++) {
     uint8_t *data = NULL;
     int length = 0, row_stride = 0, pixel_stride = 0;
@@ -156,10 +198,22 @@ static int take(carrot_h264 *decoder, int wait_ms, uint8_t *y, uint8_t *u, uint8
       break;
     }
     int shift = plane ? 1 : 0;
-    copy_plane(plane == 0 ? y : plane == 1 ? u : v, width >> shift, height >> shift, data, length, row_stride,
-               pixel_stride, crop.left >> shift, crop.top >> shift);
+    copy_plane(plane == 0 ? y : plane == 1 ? u : v, decoder->width >> shift, width >> shift, height >> shift, data,
+               length, row_stride, pixel_stride, crop.left >> shift, crop.top >> shift);
   }
   AImage_delete(image);
+  if (ok) {
+    decoder->copied++;
+  } else {
+    decoder->rejected++;
+  }
+  if (decoder->pictures == 1 || decoder->pictures % 1000 == 0) {
+    __android_log_print(ANDROID_LOG_INFO, "carrot_hud",
+                        "navi H.264 picture %ld after %ld access units: copied %ld, unreadable %ld, "
+                        "sequence %llu",
+                        decoder->pictures, decoder->queued, decoder->copied, decoder->rejected,
+                        (unsigned long long)*sequence);
+  }
   return ok;
 }
 

@@ -1,6 +1,21 @@
 use super::{media::CachedMedia, ClusterUiRenderer, Result};
 use crate::models::NaviMediaFrame;
 use openpilot_startup_ui::{camera::PlaneFormat, renderer::TextureFilter};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Decoded navigation pictures uploaded for drawing, and ones whose planes
+/// did not fit (phone HUD diagnostics).
+static UPLOADED: AtomicU64 = AtomicU64::new(0);
+static REJECTED: AtomicU64 = AtomicU64::new(0);
+
+/// `(uploaded, rejected)` decoded navigation pictures so far.
+#[must_use]
+pub fn navi_media_counters() -> (u64, u64) {
+    (
+        UPLOADED.load(Ordering::Relaxed),
+        REJECTED.load(Ordering::Relaxed),
+    )
+}
 
 pub(super) struct PlaneLayout {
     pub size: (i32, i32),
@@ -61,6 +76,16 @@ impl ClusterUiRenderer {
         cached: Option<CachedMedia>,
     ) -> Option<CachedMedia> {
         let Some(layout) = PlaneLayout::from_frame(frame) else {
+            if REJECTED.fetch_add(1, Ordering::Relaxed) == 0 {
+                let lengths = frame
+                    .plane_data
+                    .as_ref()
+                    .map(|planes| planes.each_ref().map(|plane| plane.len()));
+                eprintln!(
+                    "navi media: {} {}x{} planes {lengths:?} strides {:?} do not fit",
+                    frame.key, frame.width, frame.height, frame.plane_strides
+                );
+            }
             return cached;
         };
         let reuse = cached
@@ -99,9 +124,13 @@ impl ClusterUiRenderer {
             }
             Ok(())
         })();
-        if upload.is_err() {
+        if let Err(error) = &upload {
+            if REJECTED.fetch_add(1, Ordering::Relaxed) == 0 {
+                eprintln!("navi media: {} upload failed: {error}", frame.key);
+            }
             return if reuse { replacement } else { old };
         }
+        UPLOADED.fetch_add(1, Ordering::Relaxed);
         self.profile_add("navi_media.upload_yuv420p", start);
         value.sequence = frame.sequence;
         replacement
