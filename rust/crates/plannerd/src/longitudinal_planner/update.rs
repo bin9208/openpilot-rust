@@ -45,6 +45,7 @@ impl LongitudinalPlanner {
         let car = input.carrot.car;
         let speed = car.v_ego;
         let cruise_kph = minimum(car.v_cruise, 145.);
+        carrot.observe_noo_light(input.noo.as_ref(), input.boot_ns);
         self.cruise_kph = carrot.update_with_signals(
             &input.carrot,
             cruise_kph,
@@ -174,6 +175,13 @@ impl LongitudinalPlanner {
             lead_obstacles::predecel_limit(&input.carrot.radar.lead_cut_in_risk)
         } else {
             None
+        };
+        // TrafficLightDetectMode 3: a planned stop no red has confirmed yet.
+        let caution = (carrot.signal_caution && !reset && !car.gas_pressed)
+            .then_some(crate::carrot::CAUTION_ACCEL);
+        let cutin = match (cutin, caution) {
+            (Some(a), Some(b)) => Some(minimum(a, b)),
+            (a, b) => a.or(b),
         };
         turn_limits[0] = minimum(turn_limits[0], self.desired_acceleration + 0.05);
         turn_limits[1] =

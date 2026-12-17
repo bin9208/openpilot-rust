@@ -10,6 +10,16 @@ use openpilot_control_policy::math::{interp, maximum, minimum};
 /// braked (route 00000cb1, three times). A real green still releases, 1 s later.
 pub(super) const GREEN_RELEASE_FRAMES: u64 = 20;
 
+/// TrafficLightDetectMode 3: a stop of the model that no red confirms only slows the car
+/// this much (m/s²), from the deceleration it needs upwards.
+pub(crate) const CAUTION_ACCEL: f64 = -0.5;
+const CAUTION_NEED: f64 = 0.5;
+/// ... and is taken anyway once it has needed this for 0.5 s: no light was read in time.
+/// Replayed over 27 recorded stops at a red and 58 false ones (12-17, the recognizer at
+/// 0.8 s a result): 9 of the false ones still stop the car, each with a red in view.
+const UNCONFIRMED_NEED: f64 = 2.;
+const UNCONFIRMED_FRAMES: u32 = 10;
+
 /// A model path that ends to the side is a turn, where the model slows down
 /// without a red light. carrot allowed 5 m at any distance, but a curved road
 /// reaches 10-13 m at 100 m, which hides a red light at the end of the curve
@@ -86,6 +96,56 @@ impl CarrotPlanner {
             TrafficState::Off
         };
         Ok(())
+    }
+
+    /// The NOO light at `now` (boot time), read before each update.
+    pub(crate) fn observe_noo_light(
+        &mut self,
+        car: Option<&crate::tesla_traffic_stop::Car>,
+        now: u64,
+    ) {
+        self.noo_red = self.red_memory.update(car, now);
+    }
+
+    /// TrafficLightDetectMode 3. The model plans stops early (about 100 m) but also for
+    /// speed bumps, sharp curves and junctions; the NOO light knows red but reads it
+    /// later. A stop starts when both agree and, until then, the car slows gently. While
+    /// a red is seen the model's start sign does not count. Without a NOO light this is
+    /// mode 2.
+    pub(super) fn confirm_with_noo(&mut self, input: &Input<'_>, enabled: bool) {
+        self.signal_caution = false;
+        let Some(red) = self.noo_red.filter(|_| enabled) else {
+            self.unconfirmed_frames = 0;
+            return;
+        };
+        if red {
+            self.unconfirmed_frames = 0;
+            if self.traffic_state == TrafficState::Green {
+                self.traffic_state = TrafficState::Off;
+            }
+            return;
+        }
+        if self.traffic_state != TrafficState::Red || self.stopping() {
+            self.unconfirmed_frames = 0;
+            return;
+        }
+        let car = input.car;
+        let model_x = input.model.position.x.last().copied().unwrap_or(0.);
+        let need = car.v_ego * car.v_ego / (2. * maximum(model_x - 2., 0.5));
+        if need < UNCONFIRMED_NEED {
+            self.unconfirmed_frames = 0;
+        } else if self.model_updated {
+            self.unconfirmed_frames = self.unconfirmed_frames.saturating_add(1);
+        }
+        if self.unconfirmed_frames < UNCONFIRMED_FRAMES {
+            self.traffic_state = TrafficState::Off;
+            self.signal_caution = need >= CAUTION_NEED
+                && car.v_ego > 5.
+                && entry_allowed(car.steering_angle_deg)
+                && self.traffic_starting_count == 0
+                && !car.gas_pressed
+                && !input.traffic_lead();
+        }
     }
 
     pub(super) fn transition(

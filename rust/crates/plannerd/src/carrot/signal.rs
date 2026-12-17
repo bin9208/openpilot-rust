@@ -172,7 +172,7 @@ impl CarrotPlanner {
                 || input.car.gas_pressed
                 || input.car.left_blinker
                 || input.car.right_blinker)
-            && self.config.traffic_light_mode == 2
+            && matches!(self.config.traffic_light_mode, 2 | 3)
             && self.driving_mode != DrivingMode::High
         {
             self.traffic_state = TrafficState::Green;

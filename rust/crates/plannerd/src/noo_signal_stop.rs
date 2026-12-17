@@ -35,6 +35,8 @@ pub const REARM_DISTANCE_M: f64 = 30.;
 /// more than 8 m ahead, so a stop behind another car still follows that car.
 pub const AT_LINE_M: f64 = 6.;
 pub const AT_LINE_SPEED: f64 = 2.;
+/// A red this recent confirms the driving model's own stop (TrafficLightDetectMode 3).
+pub const RED_MEMORY_NS: u64 = 2_000_000_000;
 /// Past the line by this much: the stop is over.
 pub const PASSED_M: f64 = -3.;
 /// Below this the car stands.
@@ -64,6 +66,29 @@ fn idle(reason: &str) -> Decision {
     Decision {
         reason: reason.into(),
         ..Decision::default()
+    }
+}
+
+/// The NOO light as a second opinion for the driving model's stop detection.
+#[derive(Debug, Default)]
+pub struct RedMemory {
+    last_sample: Option<u64>,
+    last_red: Option<u64>,
+}
+
+impl RedMemory {
+    /// Whether a red was seen within [`RED_MEMORY_NS`]; `None` without a NOO light.
+    pub fn update(&mut self, car: Option<&Car>, now: u64) -> Option<bool> {
+        if let Some(car) = car.filter(|c| c.valid && c.sample > 0 && c.sample <= now) {
+            self.last_sample = Some(car.sample);
+            match car.light {
+                RED if !car.light_held => self.last_red = Some(car.sample),
+                GREEN if !car.light_held => self.last_red = None,
+                _ => {}
+            }
+        }
+        let within = |at: Option<u64>, limit| at.is_some_and(|t| now.saturating_sub(t) <= limit);
+        within(self.last_sample, AUX_LOST_NS).then(|| within(self.last_red, RED_MEMORY_NS))
     }
 }
 
@@ -634,5 +659,37 @@ mod tests {
             "inactive"
         );
         assert!(drive.run(6, RED, false).active);
+    }
+
+    #[test]
+    fn the_red_memory_needs_a_live_light_and_ends_with_a_green() {
+        let mut drive = Drive::new(15., 60.);
+        let mut memory = RedMemory::default();
+        assert_eq!(memory.update(None, drive.now), None);
+        assert_eq!(
+            memory.update(Some(&drive.car(0, false)), drive.now),
+            Some(false)
+        );
+        assert_eq!(
+            memory.update(Some(&drive.car(RED, false)), drive.now),
+            Some(true)
+        );
+        drive.now += RED_MEMORY_NS;
+        assert_eq!(
+            memory.update(Some(&drive.car(0, false)), drive.now),
+            Some(true)
+        );
+        drive.now += FRAME;
+        assert_eq!(
+            memory.update(Some(&drive.car(0, false)), drive.now),
+            Some(false)
+        );
+        memory.update(Some(&drive.car(RED, false)), drive.now);
+        assert_eq!(
+            memory.update(Some(&drive.car(GREEN, false)), drive.now),
+            Some(false)
+        );
+        assert_eq!(memory.update(None, drive.now + AUX_LOST_NS), Some(false));
+        assert_eq!(memory.update(None, drive.now + AUX_LOST_NS + 1), None);
     }
 }

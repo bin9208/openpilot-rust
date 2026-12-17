@@ -131,6 +131,7 @@ impl CarrotPlanner {
         if !detect {
             self.traffic_state = TrafficState::Off;
         }
+        self.confirm_with_noo(input, detect && self.config.traffic_light_mode == 3);
         // Counted from the model's own reading, before the start guard below
         // can force Red: a guard hold must not keep these holds alive.
         if self.traffic_state == TrafficState::Red {

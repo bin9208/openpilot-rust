@@ -22,6 +22,7 @@ mod traffic;
 mod update;
 pub use config::Config;
 pub use signal::{PrepareRead, SignalSource, Signals, StartRead};
+pub(crate) use traffic::CAUTION_ACCEL;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -101,6 +102,13 @@ pub struct CarrotPlanner {
     stop_sign_count: u64,
     /// Camera frames since the model last read a red stop (u64::MAX: none yet).
     frames_since_red: u64,
+    /// The NOO light saw a red lately (`None`: no NOO light). TrafficLightDetectMode 3.
+    noo_red: Option<bool>,
+    red_memory: crate::noo_signal_stop::RedMemory,
+    /// Camera frames an unconfirmed stop has needed firm braking.
+    unconfirmed_frames: u32,
+    /// The model plans a stop the NOO light has not confirmed: slow down gently.
+    pub signal_caution: bool,
     pub comfort_brake: f64,
     pub soft_hold_active: i32,
     pub lane_change_active: bool,
@@ -172,6 +180,10 @@ impl CarrotPlanner {
             start_sign_count: 0,
             stop_sign_count: 0,
             frames_since_red: u64::MAX,
+            noo_red: None,
+            red_memory: crate::noo_signal_stop::RedMemory::default(),
+            unconfirmed_frames: 0,
+            signal_caution: false,
             comfort_brake: 2.4,
             soft_hold_active: 0,
             lane_change_active: false,
@@ -548,6 +560,73 @@ mod stop_release_tests {
         Ok(())
     }
 
+    struct Confirmed;
+    impl Parameters for Confirmed {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            match key {
+                "TrafficLightDetectMode" => Ok(3),
+                _ => Settings.integer(key),
+            }
+        }
+        fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+            Settings.float(key)
+        }
+    }
+
+    /// One second of a planned stop `x` m ahead with the NOO `light` (`None`: no NOO light).
+    fn planned_stop(x: f64, light: Option<u8>) -> Result<CarrotPlanner, Error> {
+        let car = CarState {
+            v_ego: 15.,
+            ..CarState::default()
+        };
+        let radar = Radar::default();
+        let mut model = Model::default();
+        model.position.x = vec![x; 33];
+        model.position.y = vec![0.; 33];
+        model.velocity.x = vec![15., 0.];
+        let mut planner = CarrotPlanner::new(&mut Confirmed)?;
+        planner.config.traffic_light_mode = 3;
+        let mut input = observation(&car, &model, &radar);
+        for _ in 0..20 {
+            input.model_ns += 50_000_000;
+            let noo = light.map(|light| crate::tesla_traffic_stop::Car {
+                valid: true,
+                sample: input.model_ns,
+                light,
+                ..Default::default()
+            });
+            planner.observe_noo_light(noo.as_ref(), input.model_ns);
+            planner.update(
+                &input,
+                80.,
+                PlannerMode::Acc,
+                &mut Confirmed,
+                &mut || 100.,
+                &mut || 100.,
+            )?;
+        }
+        Ok(planner)
+    }
+
+    #[test]
+    fn mode_3_stops_once_a_red_confirms_and_only_slows_down_before() -> Result<(), Error> {
+        let red = planned_stop(90., Some(1))?;
+        assert_eq!(red.x_state, XState::E2eStop);
+        assert!(!red.signal_caution);
+        // 1.3 m/s² needed, no red: a speed bump, or a light not read yet.
+        let unseen = planned_stop(90., Some(0))?;
+        assert_eq!(unseen.x_state, XState::E2eCruise);
+        assert!(unseen.signal_caution);
+        assert_eq!(unseen.stop_distance, 1000.);
+        // 2.3 m/s² needed for 0.5 s: stop without waiting any longer.
+        let late = planned_stop(50., Some(0))?;
+        assert_eq!(late.x_state, XState::E2eStop);
+        // No NOO light: mode 2.
+        let alone = planned_stop(90., None)?;
+        assert_eq!(alone.x_state, XState::E2eStop);
+        Ok(())
+    }
+
     #[test]
     fn gap_relief_needs_matching_model_and_lamp_directions() -> Result<(), Error> {
         use crate::lane_change_gap::Reason;
@@ -812,6 +891,7 @@ mod stop_release_tests {
             planner.actual_stop_distance = 25.;
             planner.stop_distance = 25.;
             planner.x_stop = 25.;
+            planner.frames_since_red = 0;
             let mut input = observation(&car, &go, &radar);
             input.model_ns = 50_000_000;
             step(&mut planner, &input)?;
@@ -878,6 +958,7 @@ mod stop_release_tests {
             planner.actual_stop_distance = 40.;
             planner.stop_distance = 40.;
             planner.x_stop = 40.;
+            planner.frames_since_red = 0;
             let mut input = observation(&car, &go, &radar);
             for _ in 0..19 {
                 input.model_ns += 50_000_000;

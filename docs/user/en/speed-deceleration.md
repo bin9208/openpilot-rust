@@ -389,6 +389,7 @@ This uses the model's predicted path end and future speed changes, together with
 | `0` | Disabled | Detection state forced off |
 | `1` | Detect stops only | Blocks automatic departure from a complete stop |
 | `2` | Detect stop and go | May transition to departure on a green decision |
+| `3` | Stop once a red confirms (not yet verified on the road) | A stop the model plans first slows the car at -0.5 m/s²; it stops if the NOO light (`nooAux`, recognizer included) was red within 2 s, or without one once more than 2 m/s² has been needed for 0.5 s. The model's departure judgment is not used while a red is seen. Same as `2` without a NOO light |
 
 > [!IMPORTANT]
 > While decelerating, mode `1` still has a branch that can cancel the stop plan after a green decision. It cannot be interpreted as “never use any departure judgment.”
