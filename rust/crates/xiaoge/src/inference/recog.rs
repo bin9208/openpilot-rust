@@ -21,7 +21,10 @@ use std::{
 
 /// Beside xiaoge's other models, unpacked from `device-inputs/recog.tar.zst.*`.
 pub const FILE: &str = "recog/carrot_lane_v2.onnx";
-pub const OBSTACLE_FILE: &str = "recog/carrot_obst_v3.onnx";
+/// v4 (12-17): the light detector (13.5 GMAC) taught by v3 on our own drives, with a
+/// half-precision safe graph. v3 took about 1.1 s of the phone's GPU every 2 s, which the
+/// light recognizer waits behind, and its boxes came back broken (cars across the image).
+pub const OBSTACLE_FILE: &str = "recog/carrot_obst_v4.onnx";
 const WIDTH: usize = 960;
 const HEIGHT: usize = 540;
 /// The model's input height: 540 rows and 4 it ignores.
@@ -30,10 +33,10 @@ const ROWS: usize = 544;
 const MAP_W: usize = 192;
 const MAP_H: usize = 112;
 const MAP_ROWS: usize = 108;
-/// FCOS locations at 960x544 (strides 8 to 128).
-const DET_ROWS: usize = 68 * 120 + 34 * 60 + 17 * 30 + 9 * 15 + 5 * 8;
+/// FCOS locations at 672x384 (strides 8 to 128), boxes in 960x540 pixels.
+const DET_ROWS: usize = 48 * 84 + 24 * 42 + 12 * 21 + 6 * 11 + 3 * 6;
 /// 10 AI Hub road classes, then 11 car, 12 bus/truck, 13 motorbike/bicycle
-/// (v3: taught vehicles so far cars are no longer called boxes or rocks).
+/// (since v3 taught vehicles, so far cars are no longer called boxes or rocks).
 const DET_CLASSES: usize = 13;
 const FIRST_VEHICLE: usize = 11;
 const PERSON: usize = 2;
@@ -528,7 +531,7 @@ mod tests {
     #[test]
     fn obstacles_keep_the_best_box_per_class_overlap_and_drop_low_scores() {
         let found = decode_obstacles(&obstacle_outputs(&[
-            (9000, [105., 102., 198., 305.], 2, 0.8), // same person again
+            (3000, [105., 102., 198., 305.], 2, 0.8), // same person again
             (40, [100., 100., 200., 300.], 2, 0.9),   // person (best, later row)
             (41, [105., 102., 198., 305.], 5, 0.7),   // a cone at the same place
             (42, [400., 300., 420., 330.], 5, 0.3),   // too unsure

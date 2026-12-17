@@ -300,7 +300,7 @@ struct NooAux @0x80ae746ee2596b11 {
 	# Lane changes completed this drive (left negative), as counted by drivingd.
 	laneChanges @28 :Int16;
 	# Where the light fields above come from: 0 the NOO head, 1 the traffic light recognizer
-	# (xiaoge `light`, NooLightVision) while its frames are under 1 s old.
+	# (xiaoge `light`, NooLightVision) while its frames are under 1 s old, a red up to 3 s.
 	lightSource @29 :UInt8;
 	# The recognizer's light when used (-1 unsure or a first red, 0 none, 1 red, 2 green, 3 yellow)
 	# and its age in seconds (NaN when not used).

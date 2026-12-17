@@ -109,8 +109,12 @@ pub fn turn_here(turn_m: f64, stop_m: Option<f64>) -> bool {
 
 /// The light recognizer's result older than this (from its camera frames) is not used.
 pub const VISION_MAX_AGE_S: f64 = 1.0;
+/// Its red lasts longer, unless the NOO head sees green: a phone needs 0.5-2 s for one
+/// recognition, and a light is red far longer than that. A late green could start the car,
+/// so every other state keeps the short limit.
+pub const VISION_RED_MAX_AGE_S: f64 = 3.0;
 /// xiaoge's message older than this is not read at all.
-const VISION_MESSAGE_MAX_AGE_S: f64 = 1.5;
+const VISION_MESSAGE_MAX_AGE_S: f64 = VISION_RED_MAX_AGE_S;
 
 /// The NOO traffic light recognizer (xiaoge `light`, `NooLightVision`, md 12-15): while
 /// fresh its colour replaces the head's light outputs, as the recordings were scored on
@@ -148,7 +152,12 @@ impl Vision {
     fn usable(&self) -> bool {
         (-1..=3).contains(&self.state)
             && self.arrow.is_finite()
-            && (0. ..=VISION_MAX_AGE_S).contains(&self.age_s)
+            && (0. ..=if self.state == 1 {
+                VISION_RED_MAX_AGE_S
+            } else {
+                VISION_MAX_AGE_S
+            })
+                .contains(&self.age_s)
     }
 }
 
@@ -427,7 +436,10 @@ impl Filter {
 
         let (line_probs, lines) = self.lines(aux, dt.clamp(0., 0.5), now);
         let head: [f32; 5] = std::array::from_fn(|i| sigmoid(aux[i]));
-        let vision = self.vision;
+        let head_green = head[0] >= 0.5 && head[2] >= 0.5;
+        let vision = self
+            .vision
+            .filter(|v| v.age_s <= VISION_MAX_AGE_S || !head_green);
         let probs = vision.map_or(head, |v| v.probs());
         let stop_prob = sigmoid(aux[6]);
         let stop_model_m = aux[7] * 50.;
@@ -1028,6 +1040,32 @@ mod tests {
         assert_eq!(out.light_source, 0);
         assert_eq!(out.model_light, GREEN);
         assert!(out.vision_age_s.is_nan());
+    }
+
+    #[test]
+    fn a_slow_phones_red_counts_until_the_head_sees_green() {
+        let mut f = Filter::default();
+        let red = |age_s| {
+            Some(Vision {
+                state: 1,
+                arrow: 0.1,
+                age_s,
+            })
+        };
+        f.set_vision(red(2.4));
+        let out = f.update(&aux(NONE, false, None), 10., 0.);
+        assert_eq!((out.light_source, out.light), (1, RED));
+        f.set_vision(red(VISION_RED_MAX_AGE_S + 0.1));
+        let out = f.update(&aux(NONE, false, None), 10., 0.05);
+        assert_eq!((out.light_source, out.model_light), (0, NONE));
+        // An old green is never used.
+        f.set_vision(Some(Vision {
+            state: 2,
+            arrow: 0.1,
+            age_s: 1.2,
+        }));
+        let out = f.update(&aux(NONE, false, None), 10., 0.1);
+        assert_eq!((out.light_source, out.model_light), (0, NONE));
     }
 
     #[test]

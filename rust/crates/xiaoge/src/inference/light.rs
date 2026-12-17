@@ -33,7 +33,10 @@ use std::{
 };
 
 /// Beside xiaoge's other models, unpacked from `device-inputs/tlight.tar.zst.*`.
-pub const DET_FILE: &str = "tlight/tl_det_v1.onnx";
+/// v2 (12-17): v1's weights and answers in a graph the phone's GPU computes right. v1
+/// flattened each GroupNorm to one axis of up to 42,432 numbers and the half-precision sum
+/// overflowed: every result in the car (d21, d23) was the same full-width box.
+pub const DET_FILE: &str = "tlight/tl_det_v2.onnx";
 pub const CLS_FILE: &str = "tlight/tl_cls_v1.onnx";
 /// The detector's input: a Y plane this size, then its UV rows.
 const YW: usize = 1664;
@@ -55,8 +58,12 @@ const DET_TIMEOUT: Duration = Duration::from_millis(1200);
 const CLS_TIMEOUT: Duration = Duration::from_millis(800);
 /// After a refused or failed frame (App busy, hot, shedding, no App).
 const RETRY: Duration = Duration::from_secs(1);
-/// R2: a red counts when the previous result, at most this much older, was red too.
-const R2_GAP: Duration = Duration::from_millis(1000);
+/// A box wider than this part of the image is a broken reply, not a light (at most 0.26 in
+/// 703,420 boxes of 1,216 recorded segments).
+const MAX_WIDTH: f64 = 0.4;
+/// R2: a red counts when the previous result, at most this much older, was red too. On a
+/// phone one recognition took 1.4-2.1 s, so with 1 s no red could ever count.
+const R2_GAP: Duration = Duration::from_millis(2500);
 
 pub const UNSURE: i8 = -1;
 pub const NONE: i8 = 0;
@@ -290,7 +297,12 @@ impl Detection {
     }
 }
 
-/// The detector's `[LOCATIONS, 5]` output to camera-pixel boxes, best first.
+/// Whether a box can be a traffic light in an image `width` wide.
+fn plausible(d: &Detection, width: f64) -> bool {
+    (0.0..=MAX_WIDTH * width).contains(&(d.x1 - d.x0))
+}
+
+/// The detector's `LOCATIONS` rows of 5 to camera-pixel boxes, best first.
 pub fn decode(out: &[f32], b: Band) -> Vec<Detection> {
     let mut found: Vec<Detection> = out
         .chunks_exact(5)
@@ -585,7 +597,12 @@ impl LightRecognizer {
             let layout = view.frame.layout();
             let (w, h) = (layout.width as f64, layout.height as f64);
             let focal = focal_ratio(layout.width, view.wide);
-            lamps.extend(decode(out.values(), b).into_iter().map(|d| {
+            let boxes = decode(out.values(), b);
+            if boxes.iter().any(|d| !plausible(d, w)) {
+                // drivingd keeps the NOO head's light instead of a wrong "no light".
+                return Err("detector reply is broken (a box across the image)".into());
+            }
+            lamps.extend(boxes.into_iter().map(|d| {
                 (
                     Lamp {
                         wide: view.wide,
@@ -913,9 +930,27 @@ mod tests {
         let t = Instant::now();
         assert_eq!(confirm.apply(RED, t), UNSURE);
         assert_eq!(confirm.apply(RED, t + Duration::from_millis(400)), RED);
-        assert_eq!(confirm.apply(RED, t + Duration::from_millis(2000)), UNSURE);
+        // The pace of a slow phone still confirms.
+        assert_eq!(confirm.apply(RED, t + Duration::from_millis(2500)), RED);
+        assert_eq!(confirm.apply(RED, t + Duration::from_millis(5100)), UNSURE);
         confirm.forget();
-        assert_eq!(confirm.apply(GREEN, t + Duration::from_millis(2400)), GREEN);
-        assert_eq!(confirm.apply(RED, t + Duration::from_millis(2800)), UNSURE);
+        assert_eq!(confirm.apply(GREEN, t + Duration::from_millis(5500)), GREEN);
+        assert_eq!(confirm.apply(RED, t + Duration::from_millis(5900)), UNSURE);
+    }
+
+    #[test]
+    fn a_box_across_the_image_is_not_a_light() {
+        let d = |x0, x1| Detection {
+            x0,
+            y0: 100.0,
+            x1,
+            y1: 160.0,
+            score: 0.9,
+        };
+        assert!(plausible(&d(900.0, 1_000.0), 1928.0));
+        // What the phone returned for every frame on d21.
+        assert!(!plausible(&d(0.0, 1_928.0), 1928.0));
+        assert!(!plausible(&d(154.0, 1_774.0), 1928.0));
+        assert!(!plausible(&d(f64::NAN, 10.0), 1928.0));
     }
 }
