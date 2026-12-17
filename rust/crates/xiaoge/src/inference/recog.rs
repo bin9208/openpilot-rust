@@ -22,8 +22,9 @@ use std::{
 /// Beside xiaoge's other models, unpacked from `device-inputs/recog.tar.zst.*`.
 pub const FILE: &str = "recog/carrot_lane_v2.onnx";
 /// v4 (12-17): the light detector (13.5 GMAC) taught by v3 on our own drives, with a
-/// half-precision safe graph. v3 took about 1.1 s of the phone's GPU every 2 s, which the
-/// light recognizer waits behind, and its boxes came back broken (cars across the image).
+/// graph made to stay in half precision's range. v3 took about 1.1 s of the phone's GPU
+/// every 2 s, which the light recognizer waits behind, and its boxes came back broken
+/// (cars across the image).
 pub const OBSTACLE_FILE: &str = "recog/carrot_obst_v4.onnx";
 const WIDTH: usize = 960;
 const HEIGHT: usize = 540;

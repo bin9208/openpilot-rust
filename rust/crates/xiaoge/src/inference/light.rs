@@ -33,9 +33,11 @@ use std::{
 };
 
 /// Beside xiaoge's other models, unpacked from `device-inputs/tlight.tar.zst.*`.
-/// v2 (12-17): v1's weights and answers in a graph the phone's GPU computes right. v1
-/// flattened each GroupNorm to one axis of up to 42,432 numbers and the half-precision sum
-/// overflowed: every result in the car (d21, d23) was the same full-width box.
+/// v2 (12-17): v1's weights and answers in a graph with short axes and scaled sums. Every
+/// result of v1 in the car (d21, d23) was the same full-width box. The suspected cause is
+/// the half-precision sum over GroupNorm's 42,432 long axis on the phone's GPU. That is not
+/// measured on a phone, and the old obstacle graph, built the same way, runs right in
+/// Qualcomm's NPU simulator.
 pub const DET_FILE: &str = "tlight/tl_det_v2.onnx";
 pub const CLS_FILE: &str = "tlight/tl_cls_v1.onnx";
 /// The detector's input: a Y plane this size, then its UV rows.
