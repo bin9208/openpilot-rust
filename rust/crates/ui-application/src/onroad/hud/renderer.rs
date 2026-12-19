@@ -36,8 +36,16 @@ pub struct Snapshot {
     pub settings: [i32; 5],
     pub params_next: f64,
 }
-type OverlayKey = (Option<crate::overlay_state::Key>, bool, bool, i32);
+type OverlayKey = (
+    Option<crate::overlay_state::Key>,
+    bool,
+    bool,
+    i32,
+    Option<openpilot_mapsd::noo::State>,
+);
 pub struct Hud {
+    jetson: crate::onroad::hud::jetson::JetsonHud,
+    noo: super::noo::NooHud,
     overlay: openpilot_ui_framework::overlay::PaintLayer<OverlayKey>,
     overlay_state: Option<crate::overlay_state::Shared>,
     state: WidgetState,
@@ -87,6 +95,8 @@ impl Hud {
             turns.push(canvas.texture(&format!("images/{path}.png"), Default::default())?);
         }
         Ok(Self {
+            jetson: Default::default(),
+            noo: Default::default(),
             overlay: openpilot_ui_framework::overlay::PaintLayer::new(1),
             overlay_state: None,
             state: WidgetState::default(),
@@ -272,8 +282,8 @@ impl Hud {
         self.plot.paint(draw, rect)?;
         self.date(draw)?;
         self.tpms(draw)?;
-        common::badge(&self.context, draw, rect)?;
-        Ok(())
+        let model = common::badge(&self.context, &mut self.jetson, draw, rect)?;
+        self.noo.paint(draw, rect, model, self.context.big)
     }
 }
 impl Widget for Hud {
@@ -370,6 +380,7 @@ impl Widget for Hud {
     }
     fn paint(&mut self, frame: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
         self.refresh((self.context.now_monotonic)());
+        self.noo.refresh(&self.context);
         let rect = self.state.rect;
         self.plot.update(&self.context, self.settings[3])?;
         let state = self
@@ -382,6 +393,7 @@ impl Widget for Hud {
             self.blink <= 8,
             self.display < 32,
             self.settings[3],
+            self.noo.state,
         );
         let mut overlay = std::mem::replace(
             &mut self.overlay,
@@ -406,6 +418,16 @@ impl Widget for Hud {
         });
         self.exp.render(frame, draw)?;
         self.animate(draw)?;
+        let (x, width) = (f64::from(rect.x), f64::from(rect.width));
+        let badge = (width * 0.62).min(500.);
+        crate::indicator_display::draw(
+            draw,
+            (self.context.now_monotonic)(),
+            x + (width - badge) / 2.,
+            f64::from(rect.y) + f64::from(rect.height) * 0.16,
+            badge,
+            if width > 1200. { 26. } else { 19. },
+        )?;
         Ok(RenderResult::None)
     }
 }

@@ -17,7 +17,13 @@ pub struct Hello {
     pub identity: Identity,
     #[serde(default = "legacy_protocol")]
     pub protocol: u16,
+    /// The daemon offers a RAM input slot (`ram_input_v1`).
+    #[serde(default)]
+    pub shared_input: bool,
 }
+/// Cleared after a slot could not be set up, so later connections in this
+/// process copy frames over the socket instead of failing again.
+static SHARED_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 fn legacy_protocol() -> u16 {
     2
 }
@@ -93,6 +99,7 @@ pub fn encode_generation(bytes: [u8; 16]) -> String {
 pub struct ProxyClient {
     source_sof: u64,
     stream: Option<UnixStream>,
+    shared: Option<crate::shared_input::Writer>,
     pub generation: [u8; 16],
     pub identity: Identity,
     pub session: crate::session_contract::SessionContract,
@@ -135,14 +142,35 @@ impl ProxyClient {
         if !hello.ready {
             return Err(Error::Contract("owner readiness/model"));
         }
+        let session = crate::session_contract::SessionContract::parse(
+            hello.spec,
+            crate::wire::Version::from_u16(hello.protocol)?,
+        )?;
+        let shared =
+            if hello.shared_input && SHARED_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
+                match crate::shared_input::Writer::request(
+                    &mut stream,
+                    session.packed_count(),
+                    deadline,
+                ) {
+                    Ok(writer) => Some(writer),
+                    Err(error) => {
+                        // The stream position is unknown now: retire this
+                        // connection; the next one copies frames.
+                        SHARED_INPUT.store(false, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("jetlink shared input unavailable, copying frames: {error}");
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
         Ok(Self {
             stream: Some(stream),
+            shared,
             source_sof: 0,
             generation: generation(&hello.generation)?,
-            session: crate::session_contract::SessionContract::parse(
-                hello.spec,
-                crate::wire::Version::from_u16(hello.protocol)?,
-            )?,
+            session,
             identity: hello.identity,
         })
     }
@@ -179,10 +207,17 @@ impl ProxyClient {
     ) -> Result<Vec<f32>, Error> {
         self.session.check_input(warped, packed)?;
         let stream = self.stream.as_mut().ok_or(Error::Closed)?;
-        let mut request = encode_request(self.generation, frame, deadline, reset, warped, packed);
-        if self.source_sof > 0 {
-            request.extend(self.source_sof.to_le_bytes());
-        }
+        let request = if let Some(shared) = &mut self.shared {
+            let header = encode_header(self.generation, frame, deadline, reset);
+            shared.token(&header, warped, packed, self.source_sof)?
+        } else {
+            let mut request =
+                encode_request(self.generation, frame, deadline, reset, warped, packed);
+            if self.source_sof > 0 {
+                request.extend(self.source_sof.to_le_bytes());
+            }
+            request
+        };
         send_packet(stream, &request, deadline)?;
         let reply = recv_packet(stream, deadline)?;
         if reply.len() != 21 + self.session.spec.output_count()? * 4
@@ -212,6 +247,15 @@ impl Drop for ProxyClient {
         self.close();
     }
 }
+/// The 29 bytes after the request kind: generation, frame, deadline, reset.
+pub fn encode_header(generation: [u8; 16], frame: u32, deadline: Deadline, reset: bool) -> Vec<u8> {
+    let mut header = Vec::with_capacity(REQUEST_BYTES);
+    header.extend(generation);
+    header.extend(frame.to_le_bytes());
+    header.extend(deadline.0.to_le_bytes());
+    header.push(u8::from(reset));
+    header
+}
 pub fn encode_request(
     generation: [u8; 16],
     frame: u32,
@@ -220,24 +264,51 @@ pub fn encode_request(
     warped: &[u8],
     packed: &[f32],
 ) -> Vec<u8> {
-    let mut request = Vec::with_capacity(1 + REQUEST_BYTES + warped.len() + packed.len() * 4);
+    // infer_inner may append the 8-byte camera timestamp on the socket path.
+    let size = 1 + REQUEST_BYTES + warped.len() + std::mem::size_of_val(packed);
+    let mut request = Vec::with_capacity(size + 8);
     request.push(b'I');
     request.extend(generation);
     request.extend(frame.to_le_bytes());
     request.extend(deadline.0.to_le_bytes());
     request.push(u8::from(reset));
-    request.extend(warped);
+    request.extend_from_slice(warped);
     for value in packed {
         request.extend(value.to_le_bytes());
     }
     request
 }
 pub fn decode_floats(bytes: &[u8]) -> Result<Vec<f32>, Error> {
+    Ok(float_values(bytes)?.collect())
+}
+
+pub(crate) fn float_values(bytes: &[u8]) -> Result<impl Iterator<Item = f32> + '_, Error> {
     if !bytes.len().is_multiple_of(4) {
         return Err(Error::Contract("float32 bytes"));
     }
     Ok(bytes
         .chunks_exact(4)
-        .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-        .collect())
+        .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_camera_timestamp_fits_without_growing_the_request() {
+        let packed = [-1.25, 0.5];
+        let image = [1, 2, 3, 4];
+        let mut bytes = encode_request([7; 16], 42, Deadline(100), true, &image, &packed);
+        let start = 1 + REQUEST_BYTES;
+        let end = start + image.len();
+        assert_eq!(&bytes[start..end], &image);
+        assert_eq!(decode_floats(&bytes[end..]).unwrap(), packed);
+        assert!(decode_floats(&bytes[end + 1..]).is_err());
+        let capacity = bytes.capacity();
+        let len = bytes.len();
+        bytes.extend(123_u64.to_le_bytes());
+        assert_eq!(bytes.capacity(), capacity);
+        assert_eq!(&bytes[len..], &123_u64.to_le_bytes());
+    }
 }

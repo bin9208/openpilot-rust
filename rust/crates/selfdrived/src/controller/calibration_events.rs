@@ -6,6 +6,21 @@ use openpilot_cereal::{
 };
 use openpilot_messaging::state::State;
 
+fn pre_lane_event(
+    direction: log_capnp::LaneChangeDirection,
+    left_blocked: bool,
+    right_blocked: bool,
+) -> Option<E> {
+    use log_capnp::LaneChangeDirection as D;
+    match direction {
+        D::Left if left_blocked => Some(E::LaneChangeBlocked),
+        D::Right if right_blocked => Some(E::LaneChangeBlocked),
+        D::Left => Some(E::PreLaneChangeLeft),
+        D::Right => Some(E::PreLaneChangeRight),
+        D::None => None,
+    }
+}
+
 impl Controller {
     pub(super) fn hardware_events(&mut self, state: &State) -> Result<(), Error> {
         let views = Views { state };
@@ -56,7 +71,8 @@ impl Controller {
             }
             Status::Invalid => self.events.add(E::CalibrationInvalid, false),
         }
-        if self.is_ldw_enabled && state.topic("driverAssistance")?.valid {
+        let assistance = state.topic("driverAssistance")?;
+        if self.is_ldw_enabled && assistance.valid && assistance.alive {
             let assistance = views.assistance()?;
             if assistance.get_left_lane_departure() || assistance.get_right_lane_departure() {
                 self.events.add(E::Ldw, false);
@@ -130,40 +146,86 @@ impl Controller {
         &mut self,
         cs: car_state::Reader<'_>,
         state: &State,
+        effects: &mut impl Effects,
     ) -> Result<(), Error> {
         let views = Views { state };
-        if state.topic("carrotMan")?.alive {
-            let kind = views.carrot()?.get_atc_type()?.to_str()?;
-            if kind != self.atc_type_previous {
-                if !kind.contains("prepare") && self.atc_type_previous.contains("prepare") {
-                    if kind.contains("fork") {
-                        self.events.add(E::AudioLaneChange, false);
-                    }
-                } else if kind.contains("prepare") {
-                } else if kind.contains("turn") && !self.atc_type_previous.contains("turn") {
-                    self.events.add(E::AudioTurn, false);
+        let now = effects.monotonic();
+        // Announce an actual ATC lane start once, including preparation-distance
+        // requests and later lanes; a navigation phase change is not a start
+        // (carrot 563bcf440, 28827bbf9). Only a change the ATC itself started
+        // is announced (carrot 1aebc9dc4).
+        let model = state.topic("modelV2")?;
+        if !model.alive || !model.valid {
+            self.atc_lane_state_previous = None;
+        } else if model.updated {
+            let meta = views.model()?.get_meta()?;
+            let lane_state = meta.get_lane_change_state()?;
+            let carrot = state.topic("carrotMan")?;
+            if lane_state == log_capnp::LaneChangeState::LaneChangeStarting
+                && meta.get_atc_lane_change()
+                && matches!(
+                    self.atc_lane_state_previous,
+                    Some(
+                        log_capnp::LaneChangeState::Off | log_capnp::LaneChangeState::PreLaneChange
+                    )
+                )
+                && carrot.fresh(now, 1.0)
+            {
+                let direction = match meta.get_lane_change_direction()? {
+                    log_capnp::LaneChangeDirection::Left => "left",
+                    log_capnp::LaneChangeDirection::Right => "right",
+                    _ => "",
+                };
+                let kind = views.carrot()?.get_atc_type()?.to_str()?;
+                let kind = kind.strip_suffix(" prepare").unwrap_or(kind);
+                if !direction.is_empty()
+                    && ["fork", "atc", "turn"]
+                        .iter()
+                        .any(|prefix| kind == format!("{prefix} {direction}"))
+                {
+                    self.events.add(E::AudioLaneChange, false);
                 }
             }
-            self.atc_type_previous = kind.to_owned();
+            self.atc_lane_state_previous = Some(lane_state);
+        }
+        if state.topic("carrotMan")?.fresh(now, 1.0) {
+            let kind = views.carrot()?.get_atc_type()?.to_str()?;
+            if kind != self.atc_type_previous {
+                // The lane change itself is announced above, when it starts.
+                if !kind.contains("prepare")
+                    && !self.atc_type_previous.contains("prepare")
+                    && kind.contains("turn")
+                    && !self.atc_type_previous.contains("turn")
+                {
+                    self.events.add(E::AudioTurn, false);
+                    let direction = match kind {
+                        "turn left" => Some(log_capnp::LaneChangeDirection::Left),
+                        "turn right" => Some(log_capnp::LaneChangeDirection::Right),
+                        _ => None,
+                    };
+                    if let Some(direction) = direction {
+                        self.atc_turn_start = (now * 1e9) as u64;
+                        self.atc_turn_direction = direction;
+                    }
+                }
+                kind.clone_into(&mut self.atc_type_previous);
+            }
+        } else {
+            self.atc_type_previous.clear();
+        }
+        let model = state.topic("modelV2")?;
+        if !model.valid || !model.alive {
+            return Ok(());
         }
         let meta = views.model()?.get_meta()?;
         match meta.get_lane_change_state()? {
             log_capnp::LaneChangeState::PreLaneChange => {
-                let direction = meta.get_lane_change_direction()?;
-                if (cs.get_left_blindspot() && direction == log_capnp::LaneChangeDirection::Left)
-                    || (cs.get_right_blindspot()
-                        && direction == log_capnp::LaneChangeDirection::Right)
-                {
-                    self.events.add(E::LaneChangeBlocked, false);
-                } else {
-                    self.events.add(
-                        if direction == log_capnp::LaneChangeDirection::Left {
-                            E::PreLaneChangeLeft
-                        } else {
-                            E::PreLaneChangeRight
-                        },
-                        false,
-                    );
+                if let Some(event) = pre_lane_event(
+                    meta.get_lane_change_direction()?,
+                    cs.get_left_blindspot(),
+                    cs.get_right_blindspot(),
+                ) {
+                    self.events.add(event, false);
                 }
             }
             log_capnp::LaneChangeState::LaneChangeStarting
@@ -173,5 +235,26 @@ impl Controller {
             log_capnp::LaneChangeState::Off => (),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_cereal::log_capnp::LaneChangeDirection as D;
+
+    #[test]
+    fn pre_lane_change_needs_a_direction_and_checks_only_that_side() {
+        for (direction, left, right, expected) in [
+            (D::None, false, false, None),
+            (D::None, true, true, None),
+            (D::Left, false, true, Some(E::PreLaneChangeLeft)),
+            (D::Right, true, false, Some(E::PreLaneChangeRight)),
+            (D::Left, true, false, Some(E::LaneChangeBlocked)),
+            (D::Right, false, true, Some(E::LaneChangeBlocked)),
+        ] {
+            let actual = pre_lane_event(direction, left, right);
+            assert_eq!(actual, expected);
+        }
     }
 }

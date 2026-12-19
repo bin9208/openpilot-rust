@@ -1,3 +1,4 @@
+pub mod centering;
 pub mod config;
 pub mod controller;
 mod feedback;
@@ -6,15 +7,19 @@ mod hud;
 pub mod input_decode;
 pub mod inputs;
 pub mod interface;
+pub mod lane_change_boost;
 pub mod lateral;
 mod lateral_torque;
 pub mod longitudinal;
 pub mod parameters;
+pub mod physical_hold;
+pub mod pocket_hold;
 pub mod publication;
 mod readiness;
 pub mod sanitize;
 pub mod suspend;
 pub mod torque_neural;
+pub mod turn_gain;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -61,6 +61,16 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	positionMonoTime @44 :UInt64;
 	positionSource @45 :Text;
 	positionHeadingValid @46 :Bool;
+	atcLanes @47 :Text;
+	# Stock-navigation curve and junction outputs (appended to preserve fork wire ordinals).
+	vehicleNaviCurveCurrentSpeed @48 : Float32;
+	vehicleNaviCurveIsRamp @49 : Bool;
+	vehicleNaviJunctionType @50 : UInt8;
+	vehicleNaviJunctionSide @51 : UInt8;
+	vehicleNaviJunctionDistance @52 : Int32;
+	externalRouteActive @53 : Bool; # connected Carrot TBT/route owner; excludes Waze speed-only input
+	vehicleNaviAtcActive @54 : Bool; # current ATC guidance comes from stock navigation (joongyu01 @43)
+	externalNavigationConnected @55 : Bool; # includes idle apps and Waze, independent of junction display (joongyu01 @44)
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {
@@ -236,13 +246,83 @@ struct CarrotNaviMedia @0xf35cc4560bbf6ec2 {
 	payload @14 :Data;
 }
 
-struct CustomReserved3 @0xda96579883444c35 {
+# NOO input v0 (drivingd `noo.rs`): the 47 navigation floats a NOO model gets
+# with NavModelCommand 2, logged at 5 Hz while navigation or the recognizer is
+# alive so the device vector can be checked against the offline builder.
+struct NooInput @0xda96579883444c35 {
+	version @0 :UInt8;
+	navModelCommand @1 :Int8;
+	vector @2 :List(Float32);
+	naviPresent @3 :Bool;
+	recogPresent @4 :Bool;
 }
 
-struct CustomReserved4 @0x80ae746ee2596b11 {
+# NOO auxiliary outputs (drivingd `noo_aux.rs`) from a model with the
+# `noo_aux` output slice: the 17 raw values, the light and a stop line
+# distance dead-reckoned between sightings, every model frame.
+struct NooAux @0x80ae746ee2596b11 {
+	version @0 :UInt8;
+	frameId @1 :UInt32;
+	raw @2 :List(Float32);
+	# CLOCK_BOOTTIME ns, the clock of the stop-line constraint.
+	sampleBootTime @3 :UInt64;
+	# 0 none, 1 red, 2 green, 3 yellow, after route turn rules.
+	light @4 :UInt8;
+	modelLight @5 :UInt8;
+	lightProb @6 :Float32;
+	redProb @7 :Float32;
+	greenProb @8 :Float32;
+	yellowProb @9 :Float32;
+	leftArrowProb @10 :Float32;
+	stopLineProb @11 :Float32;
+	stopLineModel @12 :Float32;
+	# Filtered stop line distance (m), NaN when none.
+	stopLineDistance @13 :Float32;
+	stopLineAge @14 :Float32;
+	crosswalkProb @15 :Float32;
+	crosswalkDistance @16 :Float32;
+	turn @17 :Int8;
+	# Lane lines from the aux head, smoothed (~0.7 s): 0 unknown, 1 dashed, 2 solid, 3 yellow.
+	leftLine @18 :UInt8;
+	rightLine @19 :UInt8;
+	# A solid or yellow line on that side: automatic lane changes toward it wait (NooLaneLineGuard).
+	leftBlock @20 :Bool;
+	rightBlock @21 :Bool;
+	# Smoothed probabilities: left solid, left dashed, right solid, right dashed, left yellow, right yellow, blue.
+	lineProbs @22 :List(Float32);
+	# Estimated lane from the left (1-based, 0 unknown): yellow line on the left = 1, right edge = TMAP count,
+	# then counted lane changes.  Logged only.
+	laneIndex @23 :Int8;
+	# 0 none, 1 left yellow, 2 right edge, 3 counted lane change.
+	laneIndexSource @24 :UInt8;
+	laneIndexAge @25 :Float32;
+	# TMAP lane count and lane (carrotNavi.laneCurrent), 0 unknown.
+	mapLaneCount @26 :Int8;
+	mapLane @27 :Int8;
+	# Lane changes completed this drive (left negative), as counted by drivingd.
+	laneChanges @28 :Int16;
+	# Where the light fields above come from: 0 the NOO head, 1 the traffic light recognizer
+	# (xiaoge `light`, NooLightVision) while its frames are under 1 s old.
+	lightSource @29 :UInt8;
+	# The recognizer's light when used (-1 unsure or a first red, 0 none, 1 red, 2 green, 3 yellow)
+	# and its age in seconds (NaN when not used).
+	visionLight @30 :Int8;
+	visionAge @31 :Float32;
 }
 
-struct CustomReserved5 @0xa5cd762cd951a455 {
+# plannerd stop-line decision from `nooAux` (NooSignalStop 1).
+struct NooStop @0xa5cd762cd951a455 {
+	enabled @0 :Bool;
+	active @1 :Bool;
+	hold @2 :Bool;
+	warn @3 :Bool;
+	fault @4 :Bool;
+	distance @5 :Float32;
+	requiredDecel @6 :Float32;
+	reason @7 :Text;
+	light @8 :UInt8;
+	stopLineDistance @9 :Float32;
+	vEgo @10 :Float32;
 }
 
 struct CustomReserved6 @0xf98d843bfd7004a3 {
@@ -284,5 +364,75 @@ struct CustomReserved17 @0xa30662f84033036c {
 struct CustomReserved18 @0xc86a3d38d13eb3ef {
 }
 
-struct CustomReserved19 @0xa4f1eb3323f5f582 {
+# BLE ELM327 OBD dongle (selfdrive/carrot/obd/obdd.py, param ObdBleDongle). Display/logging only, never read by controls.
+struct ObdTire {
+  pressurePsi @0 :Float32;
+  temperatureC @1 :Float32;
+}
+
+# One ELM327 response payload after the 62 xx xx echo, so old logs can be re-decoded when an offset is corrected.
+struct ObdRaw {
+  ecu @0 :UInt16;       # request header, e.g. 0x7A0
+  did @1 :UInt16;       # UDS 0x22 data identifier, e.g. 0xC00B; 0xF400 | pid = OBD Mode 01 PID from 0x7E0 (non-EV cars)
+  data @2 :Data;
+  monoTime @3 :UInt64;  # monotonic ns when the response arrived
+}
+
+struct ObdData @0xa4f1eb3323f5f582 {
+  state @0 :Text;            # off | waiting (car not identified yet) | radio | searching | connecting | polling | error:<why>
+  connected @1 :Bool;
+  tires @2 :List(ObdTire);   # FL, FR, RL, RR; empty until the first read
+  tiresMonoTime @3 :UInt64;  # monotonic ns of the last good 7A0 22C00B
+  # Unknown or unread values are NaN and lists are empty (cellVoltageMaxNo/MinNo: 0, cells count from 1).
+  socBms @4 :Float32;
+  socDisplay @5 :Float32;
+  soh @6 :Float32;
+  packVoltage @7 :Float32;   # V
+  packCurrent @8 :Float32;   # A, + discharge
+  packPower @9 :Float32;     # kW
+  battTempMax @10 :Float32;
+  battTempMin @11 :Float32;
+  battHeaterTemp @12 :Float32;
+  moduleTemps @13 :List(Float32);
+  availChargePower @14 :Float32;     # kW
+  availDischargePower @15 :Float32;  # kW
+  cellVoltageMax @16 :Float32;
+  cellVoltageMaxNo @17 :UInt8;
+  cellVoltageMin @18 :Float32;
+  cellVoltageMinNo @19 :UInt8;
+  cellVoltages @20 :List(Float32);
+  cumEnergyCharged @21 :Float32;     # kWh
+  cumEnergyDischarged @22 :Float32;  # kWh
+  cumChargeAh @23 :Float32;
+  cumDischargeAh @24 :Float32;
+  operatingHours @25 :Float32;
+  isolationKohm @26 :Float32;
+  auxBatteryVoltage @27 :Float32;
+  motorRpmFront @28 :Float32;
+  motorRpmRear @29 :Float32;
+  motorTorque @30 :Float32;          # Nm
+  dcLinkVoltage @31 :Float32;
+  inverterCapVoltage @32 :Float32;
+  mcuTemp @33 :Float32;
+  remainingEnergy @34 :Float32;      # kWh
+  indoorTemp @35 :Float32;
+  outdoorTemp @36 :Float32;
+  requestedChargeCurrent @37 :Float32;
+  raw @38 :List(ObdRaw);     # every response received since the previous message
+  # 7E4 220135/220136 per-module figure in %, as the owner's logger (det_m01..32): 100.0 = new, lower = more worn.
+  moduleDeterioration @39 :List(Float32);  # modules 1..32 (6 cells each); NaN for a half not read
+  deteriorationMax @40 :Float32;           # highest module % (least worn)
+  deteriorationMaxCellNo @41 :UInt8;       # 220105 byte 30 (Torque "Minimum Deterioration Cell No"); 0 unknown
+  deteriorationMin @42 :Float32;           # lowest module % (most worn)
+  deteriorationMinCellNo @43 :UInt8;       # 220105 byte 27 (Torque "Maximum Deterioration Cell No"); 0 unknown
+  # Read set by car (obdd profile_of, from CarParams): "ev" = Hyundai/Kia EV (fields above), "ice" = every other car
+  # (SAE J1979 Mode 01 from 0x7E0 below, plus tires/indoor/outdoor); "" before the first connect.
+  profile @44 :Text;
+  engineRpm @45 :Float32;             # rpm
+  coolantTemp @46 :Float32;           # degC
+  engineLoad @47 :Float32;            # % (calculated load)
+  intakeAirTemp @48 :Float32;         # degC
+  fuelLevel @49 :Float32;             # %
+  controlModuleVoltage @50 :Float32;  # V
+  ambientAirTemp @51 :Float32;        # degC
 }

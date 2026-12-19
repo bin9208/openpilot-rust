@@ -81,6 +81,26 @@ def test_gap_cycle_setting_is_registered_and_in_gap_menu(settings):
   assert section["items"].index("CruiseGapLevels") < section["items"].index("TFollowGap1")
 
 
+def test_navigation_camera_completion_times_are_adjacent_and_source_specific(settings):
+  _, by_name, _ = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  items = next(section["items"] for category in categories for group in category["groups"] if group["id"] == "SPEED"
+               for section in group["sections"] if section["id"] == "SPEED_CAMERA")
+  external, stock = "AutoNaviSpeedCtrlEnd", "VehicleNaviSpeedCtrlEnd"
+  assert items.index(stock) == items.index(external) + 1
+  registry = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  for name, default in ((external, 6), (stock, 7)):
+    param = by_name[name]
+    assert (param["min"], param["max"], param["unit"], param["display_unit"], param["default"]) == (3, 20, 1, "timeSec", default)
+    assert items.count(name) == 1
+    assert f'{{"{name}", {{PERSISTENT, INT, "7"}}}}' in registry
+  for prefix, label in (("", "외부내비"), ("e", "External"), ("c", "外部")):
+    assert label in by_name[external][prefix + "title"]
+    assert "vNAVI" in by_name[stock][prefix + "title"]
+    assert "TMAP" in by_name[external][prefix + "descr"] or "티맵" in by_name[external][prefix + "descr"]
+    assert "vNAVI" in by_name[stock][prefix + "descr"]
+
+
 def test_rear_camera_hold_uses_meter_values_and_persistent_default(settings, params):
   hold = next(p for p in params if p["name"] == "AutoNaviRearCameraHoldDistance")
   assert (hold["min"], hold["max"], hold["default"], hold["unit"]) == (0, 300, 100, 10)
@@ -106,7 +126,17 @@ def test_onnx_vision_toggle_uses_existing_runtime_flag_and_first_steering_sectio
     "OnnxLaneThreshold", "OnnxLaneIntervalMs", "OnnxBsdThreshold",
     "OnnxBsdSmoothingMs", "OnnxBsdIntervalMs",
   ]
-  assert onnx["params"] == ["ShareData", *detail_names]
+  assert onnx["params"] == ["ShareData", "OnnxComputeMode", "OnnxCarrotRecognizer", "OnnxBsdEnabled", *detail_names]
+  compute = by_name["OnnxComputeMode"]
+  assert (compute["control"], compute["min"], compute["max"], compute["default"]) == ("select", 0, 3, 0)
+  assert compute["detail_parent"] == "ShareData"
+  assert all(len(options) == 4 for options in compute["options"].values())
+  assert '{"OnnxComputeMode", {PERSISTENT, INT, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  recog = by_name["OnnxCarrotRecognizer"]
+  assert (recog["control"], recog["min"], recog["max"], recog["default"]) == ("toggle", 0, 1, 0)
+  assert recog["detail_parent"] == "ShareData"
+  assert recog["detail_section"] == "lane"
+  assert '{"OnnxCarrotRecognizer", {PERSISTENT, INT, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   assert "ShareData" not in lane_change["params"]
   for name in detail_names:
     assert by_name[name]["detail_parent"] == "ShareData"
@@ -533,3 +563,27 @@ def test_declared_numeric_bounds_stay_intact(params):
   assert (by_name["ApplyModelSpeed"]["min"], by_name["ApplyModelSpeed"]["max"]) == (-120, 120)
   assert by_name["ApplyModelSpeed"]["default"] == 0
   assert by_name["TFollowDecelBoost"]["unit"] == 10
+
+
+def test_every_setting_is_reachable_from_the_menu(settings, params):
+  """A setting missing from the menu is invisible in the settings page and its search."""
+  def names(node):
+    for group in node.get("groups", []):
+      yield from group.get("params", [])
+      yield from names(group)
+
+  listed = {name for category in settings["menu"] for name in names(category)}
+  assert [p["name"] for p in params if p["name"] not in listed] == []
+
+
+def test_carrot_vision_camera_defaults_to_road_and_follows_enable_switch(settings):
+  _, by_name, _ = group_index(settings)
+  camera = by_name["CarrotVisionCamera"]
+  assert (camera["control"], camera["min"], camera["max"], camera["default"]) == ("select", 0, 1, 0)
+  assert camera["options"]["en"] == ["Road camera", "Wide camera"]
+  assert all(len(camera["options"][lang]) == 2 for lang in ("ko", "zh"))
+  assert '{"CarrotVisionCamera", {PERSISTENT, INT, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  categories = build_menu_categories(settings, by_name)
+  items = next(section["items"] for category in categories for group in category["groups"]
+               for section in group["sections"] if "CarrotVisionEnabled" in section["items"])
+  assert items.index("CarrotVisionCamera") == items.index("CarrotVisionEnabled") + 1

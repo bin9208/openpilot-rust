@@ -31,7 +31,7 @@ pub fn publish(
     let mut car = Builder::new_default();
     {
         let mut event = car.init_root::<event::Builder<'_>>();
-        event.set_valid(input.car.can_valid);
+        event.set_valid(input.car.can_valid && input.selfdrive.current);
 
         let mut cc = event.init_car_control();
         cc.set_enabled(command.enabled);
@@ -39,6 +39,7 @@ pub fn publish(
         cc.set_long_active(command.longitudinal);
         cc.set_left_blinker(command.left);
         cc.set_right_blinker(command.right);
+        cc.set_assistant_lane_signal_id(command.assistant_id.as_str());
         {
             let mut actuators = cc.reborrow().init_actuators();
             actuators.set_long_control_state(state(controls.longitudinal.state));
@@ -105,6 +106,7 @@ pub fn publish(
         cs.set_longitudinal_plan_mono_time(input.long_time);
         cs.set_lateral_plan_mono_time(input.model_time);
         cs.set_desired_curvature(controls.desired as f32);
+        cs.set_desired_curvature_target(controls.target as f32);
         cs.set_long_control_state(state(controls.longitudinal.state));
         cs.set_up_accel_cmd(controls.longitudinal.pid.p as f32);
         cs.set_ui_accel_cmd(controls.longitudinal.pid.i as f32);

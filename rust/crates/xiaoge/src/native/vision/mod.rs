@@ -1,5 +1,6 @@
 mod camera;
 mod diagnostics;
+mod light;
 mod publisher;
 mod road;
 mod wide;
@@ -78,12 +79,15 @@ pub fn run(options: Options, parent_running: Arc<AtomicBool>) -> Result<(), Erro
         .name("xiaoge-resources".into())
         .spawn(move || diagnostics::resources(resources))?;
     let publisher = publisher::Publisher::start()?;
-    let (ready, wait) = mpsc::sync_channel(2);
+    let workers: Vec<(&str, CameraWorker)> = vec![
+        ("wide", wide::run),
+        ("road", road::run),
+        ("light", light::run),
+    ];
+    let (ready, wait) = mpsc::sync_channel(workers.len());
     let mut starters = Vec::new();
-    for (name, worker) in [
-        ("wide", wide::run as CameraWorker),
-        ("road", road::run as CameraWorker),
-    ] {
+    let count = workers.len();
+    for (name, worker) in workers {
         let (start, started) = mpsc::sync_channel(1);
         starters.push(start);
         let shared = Arc::clone(&shared);
@@ -101,7 +105,7 @@ pub fn run(options: Options, parent_running: Arc<AtomicBool>) -> Result<(), Erro
             })?;
     }
     drop(ready);
-    for _ in 0..2 {
+    for _ in 0..count {
         wait.recv()
             .map_err(|_| Error::Contract("camera owner startup failed"))??;
     }

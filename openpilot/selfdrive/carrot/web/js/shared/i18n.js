@@ -253,6 +253,7 @@ function renderUIText() {
   setText("btnToolsCarSelect", getUIText("car_select", "Car Select"));
   setText("btnToolsLanguage", getUIText("language", "Language"));
   setText("btnToolsWebSettings", getUIText("web_settings", "Web Settings"));
+  setText("toolsAssistantLabel", getUIText("assistant_title", "ChatGPT assistant"));
   setText("btnDeviceInfo", getUIText("info", "Info"));
   setText("btnGitBranch", "change branch");
   setText("btnGitResetRepo", "reset repo");
@@ -281,6 +282,10 @@ function renderUIText() {
   setText("logsDashcamTitle", s.logs_dashcam || "Dashcam");
   setText("logsScreenTitle", s.logs_screenrecord || "Screen Record");
   setText("btnStartVision", `▶ ${s.start_vision || "Start Drive Vision"}`);
+  document.getElementById("carrotVisionCamera")?.setAttribute("aria-label", s.vision_camera || "Live camera");
+  setText("carrotVisionCameraDefault", s.vision_camera_default || "Device default");
+  setText("carrotVisionCameraRoad", s.vision_camera_road || "Road camera");
+  setText("carrotVisionCameraWide", s.vision_camera_wide || "Wide camera");
   setText("btnVisionStop", s.vision_stop || "Stop");
   if (typeof applyRecordFabState === "function") applyRecordFabState();
   window.DriveVisionFacade?.lifecycle?.renderText?.();

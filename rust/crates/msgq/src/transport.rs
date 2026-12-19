@@ -157,6 +157,28 @@ impl MultiSubscriber {
         self.poll(milliseconds(timeout)?)
     }
 
+    /// Like `poll_ready`, reusing the caller's index list. Discard partial
+    /// scans on error so a previous wakeup cannot be replayed.
+    pub fn poll_ready_into(
+        &mut self,
+        timeout: Duration,
+        ready: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        milliseconds(timeout)
+            .and_then(|ms| self.poll_into(ms, None, ready))
+            .inspect_err(|_| ready.clear())
+    }
+
+    /// `poll_ready`, returning no earlier than `not_before`: messages that
+    /// arrive meanwhile are collected in one scan (see `queue::poll_not_before`).
+    pub fn poll_ready_not_before(
+        &mut self,
+        timeout: Duration,
+        not_before: std::time::Instant,
+    ) -> Result<Vec<usize>, Error> {
+        self.poll_with(milliseconds(timeout)?, Some(not_before))
+    }
+
     pub fn receive_one(&mut self, index: usize) -> Result<Option<Vec<u8>>, Error> {
         self.queues
             .get_mut(index)
@@ -224,11 +246,31 @@ impl MultiSubscriber {
     }
 
     fn poll(&mut self, timeout_ms: i32) -> Result<Vec<usize>, Error> {
+        self.poll_with(timeout_ms, None)
+    }
+
+    fn poll_with(
+        &mut self,
+        timeout_ms: i32,
+        not_before: Option<std::time::Instant>,
+    ) -> Result<Vec<usize>, Error> {
         let mut ready = Vec::with_capacity(self.queues.len());
-        queue::poll(timeout_ms, || {
+        self.poll_into(timeout_ms, not_before, &mut ready)?;
+        Ok(ready)
+    }
+
+    fn poll_into(
+        &mut self,
+        timeout_ms: i32,
+        not_before: Option<std::time::Instant>,
+        ready: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let endpoints = &self.endpoints;
+        let queues = &mut self.queues;
+        let scan = || {
             ready.clear();
-            for (index, queue) in self.queues.iter_mut().enumerate() {
-                if self.endpoints[index].polled {
+            for (index, queue) in queues.iter_mut().enumerate() {
+                if endpoints[index].polled {
                     if let Some(queue) = queue {
                         if queue.ready()? {
                             ready.push(index);
@@ -237,13 +279,17 @@ impl MultiSubscriber {
                 }
             }
             Ok(!ready.is_empty())
-        })?;
+        };
+        match not_before {
+            Some(not_before) => queue::poll_not_before(timeout_ms, not_before, scan)?,
+            None => queue::poll(timeout_ms, scan)?,
+        }
         for (index, queue) in self.queues.iter().enumerate() {
             if queue.is_some() && !self.endpoints[index].polled {
                 ready.push(index);
             }
         }
-        Ok(ready)
+        Ok(())
     }
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Vec<QueuedMessage>, Error> {
@@ -285,5 +331,28 @@ impl Subscriber {
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, Error> {
         self.queue.receive(milliseconds(timeout)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, MultiSubscriber, Subscription};
+
+    #[test]
+    fn an_idle_or_failed_poll_cannot_replay_an_earlier_wakeup() {
+        let mut sub = MultiSubscriber::lazy_for_runtime(&[Subscription {
+            endpoint: "carState",
+            capacity: 256_000,
+            polled: true,
+        }])
+        .unwrap();
+        let mut ready = vec![0];
+        let storage = ready.as_ptr();
+        sub.poll_ready_into(Duration::ZERO, &mut ready).unwrap();
+        assert!(ready.is_empty());
+        ready.push(0);
+        assert!(sub.poll_ready_into(Duration::MAX, &mut ready).is_err());
+        assert!(ready.is_empty());
+        assert_eq!(ready.as_ptr(), storage);
     }
 }

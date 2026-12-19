@@ -20,6 +20,7 @@ pub mod lateral_mpc;
 #[cfg(feature = "native-skip-miri")]
 pub mod lateral_planner;
 pub mod lead;
+pub mod lead_close_brake;
 pub mod lead_dynamics;
 pub mod lead_obstacles;
 pub mod lead_response;
@@ -31,6 +32,7 @@ pub mod model;
 pub mod model_decode;
 #[cfg(feature = "native-skip-miri")]
 pub mod native_parameters;
+pub mod noo_signal_stop;
 pub mod number;
 pub mod parameters;
 pub mod path_geometry;
@@ -48,7 +50,9 @@ pub mod radar_decode;
 #[cfg(feature = "native-skip-miri")]
 pub mod runtime;
 pub mod signal;
+pub mod stop_go_assist;
 pub mod stopping_lead;
+pub mod tesla_traffic_stop;
 pub mod traffic_stop;
 pub mod turn_accel;
 pub mod types;

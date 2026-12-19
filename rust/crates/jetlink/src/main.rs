@@ -10,9 +10,7 @@ use openpilot_jetlink::{
     Error,
 };
 use openpilot_params::Params;
-use openpilot_runtime_core::jetlink_port::{Input as PortInput, Port};
-use openpilot_runtime_core::jetlink_power::{self, Action as DrawAction, Draw};
-mod usb_policy;
+use openpilot_runtime_core::jetlink_power::{self, InputPower};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -42,21 +40,8 @@ enum EntryError {
     Jetlink(#[from] Error),
 }
 
-fn bool_param(params: &Params, key: &str) -> Result<bool, EntryError> {
-    Ok(params.get(key)?.is_some_and(|v| v == b"1"))
-}
-fn draw(action: DrawAction) -> std::io::Result<()> {
-    root_command(
-        "--usb-draw",
-        if action == DrawAction::Cut {
-            "off"
-        } else {
-            "on"
-        },
-        Duration::from_secs(2),
-    )
-}
-fn root_command(flag: &str, action: &str, timeout: Duration) -> std::io::Result<()> {
+/// Runs the root cut helper; Ok(true) when the zero-current vote was applied.
+fn cut_input() -> std::io::Result<bool> {
     let mut command = if rustix::process::geteuid().is_root() {
         Command::new(env::current_exe()?)
     } else {
@@ -64,14 +49,14 @@ fn root_command(flag: &str, action: &str, timeout: Duration) -> std::io::Result<
         command.arg("-n").arg(env::current_exe()?);
         command
     };
-    let mut child = command.args([flag, action]).stdin(Stdio::null()).spawn()?;
-    let until = Instant::now() + timeout;
+    let mut child = command.arg("--usb-power").stdin(Stdio::null()).spawn()?;
+    let until = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(std::io::Error::other(format!("USB helper {action} failed")))
+            return match status.code() {
+                Some(0) => Ok(true),
+                Some(3) => Ok(false),
+                _ => Err(std::io::Error::other("USB input-current helper failed")),
             };
         }
         if Instant::now() >= until {
@@ -79,36 +64,10 @@ fn root_command(flag: &str, action: &str, timeout: Duration) -> std::io::Result<
             child.wait()?;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("USB helper {action} exceeded {}s", timeout.as_secs()),
+                "USB input-current helper exceeded 5s",
             ));
         }
         thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn usb_command(action: &str) -> bool {
-    let timeout = if matches!(action, "port-source" | "port-sink") {
-        4
-    } else {
-        2
-    };
-    match root_command("--usb-policy", action, Duration::from_secs(timeout)) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("Jetlink {action}: {error}");
-            false
-        }
-    }
-}
-
-fn steer_draw(policy: &mut Draw, wanted: bool) {
-    let role = if !wanted && policy.settled != Some(false) {
-        fs::read_to_string(jetlink_power::POWER_ROLE).ok()
-    } else {
-        None
-    };
-    if let Err(error) = policy.update(wanted, role.as_deref().map(str::trim), draw) {
-        eprintln!("Jetlink USB input-current policy: {error}");
     }
 }
 
@@ -118,7 +77,8 @@ fn setup_backoff(detail: &str) -> Duration {
     {
         Duration::from_secs(2)
     } else {
-        Duration::from_secs(60)
+        // Carrot retries a failed session after 2 s.
+        Duration::from_secs(2)
     }
 }
 fn setup_plain_gadget() -> Result<(), Error> {
@@ -159,7 +119,7 @@ fn setup_gadget(mode: TransportMode) -> Result<(), Error> {
     if mode.composite() {
         return mobile::root("gadget");
     }
-    let gadget = Path::new("/sys/kernel/config/usb_gadget/carrot_jetlink");
+    let gadget = Path::new(openpilot_jetlink::gadget::GADGET);
     if gadget.join("functions/ncm.jetlink").exists()
         || gadget.join("configs/c.1/ncm.jetlink").is_symlink()
     {
@@ -218,12 +178,14 @@ impl Link {
 fn publish_link(
     socket: &Path,
     link: Option<&Link>,
+    fallback_status: Option<&serde_json::Value>,
     configured: TransportMode,
     state: &str,
     detail: &str,
 ) -> Result<(), Error> {
     let mut value = link
         .and_then(|link| link.status.lock().ok().map(|value| value.clone()))
+        .or_else(|| fallback_status.cloned())
         .unwrap_or_else(|| serde_json::json!({}));
     let transport = if link.is_some_and(|link| link.tcp.load(Ordering::Acquire)) {
         "ios"
@@ -291,34 +253,22 @@ fn options(
 
 fn run() -> Result<(), EntryError> {
     let helper_args = env::args().skip(1).collect::<Vec<_>>();
-    if helper_args.len() == 2 && helper_args[0] == "--usb-policy" {
-        if !rustix::process::geteuid().is_root() {
-            return Err(EntryError::Arguments("USB policy helper requires root"));
-        }
-        if !Path::new("/AGNOS").is_file() {
-            return Err(EntryError::Arguments("USB hardware policy requires AGNOS"));
-        }
-        usb_policy::apply(&helper_args[1])?;
-        return Ok(());
-    }
-    if helper_args.len() == 2 && helper_args[0] == "--usb-draw" {
+    if helper_args == ["--usb-power"] {
         if !rustix::process::geteuid().is_root() {
             return Err(EntryError::Arguments(
                 "USB input-current helper requires root",
             ));
         }
-        if !Path::new("/AGNOS").is_file() {
-            return Err(EntryError::Arguments(
-                "USB input-current policy requires AGNOS",
-            ));
-        }
-        let action = match helper_args[1].as_str() {
-            "off" => DrawAction::Cut,
-            "on" => DrawAction::Restore,
-            _ => return Err(EntryError::Arguments("USB draw action must be off or on")),
-        };
-        jetlink_power::apply(action)?;
-        return Ok(());
+        let cut = jetlink_power::cut_input_with_supply(
+            Path::new(jetlink_power::POWER_ROLE),
+            Some(Path::new(jetlink_power::SUPPLY_VOLTAGE_MV)),
+            Path::new(jetlink_power::VOTER),
+        )?;
+        std::process::exit(if cut == jetlink_power::Cut::Applied {
+            0
+        } else {
+            3
+        });
     }
     if helper_args == ["--wifi-publisher"] {
         openpilot_jetlink::wifi::run()?;
@@ -371,6 +321,16 @@ fn run() -> Result<(), EntryError> {
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(std::io::Error::from)?;
     let params = Arc::new(Params::for_runtime()?);
+    // In P, stopped and disengaged counts as parked for a model pick (`park`).
+    openpilot_jetlink::park::spawn();
+    // Carrot's auxiliary vision: xiaoge asks here for its camera models to run
+    // on the App. Without the socket xiaoge keeps running them on the CPU.
+    if let Err(error) = openpilot_jetlink::aux::serve_local(
+        openpilot_jetlink::aux::shared(),
+        Path::new(openpilot_jetlink::aux::SOCKET),
+    ) {
+        eprintln!("jetlink aux socket: {error}");
+    }
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
@@ -409,80 +369,44 @@ fn run() -> Result<(), EntryError> {
     let mut effective_transport = transport_mode;
     let mut reconnect_at = Instant::now();
     let mut owner = GadgetOwner::default();
-    let mut draw_policy = Draw::default();
-    let mut port_policy = Port::default();
-    let mut tuning = usb_policy::Tuning::default();
+    let mut input_power = InputPower::default();
     let clock = Instant::now();
-    let mut port_active = true;
     let agnos = Path::new("/AGNOS").is_file();
     let mut link: Option<Link> = None;
     let mut usb_probes = 0usize;
     let mut grace = Duration::from_secs(5);
     let mut failed = false;
     let mut failure_detail = String::new();
+    let mut last_loss: Option<(String, serde_json::Value)> = None;
     let mut count = 0;
+    openpilot_jetlink::diag::log(
+        Some(&cache),
+        format!(
+            "jetlinkd start: transport={transport_mode:?} protocol={protocol_setting} orin_pick={} cache={}",
+            openpilot_jetlink::jetson_pick::read(&cache).unwrap_or_else(|_| "?".into()),
+            cache.display()
+        ),
+    );
     while !stop.load(Ordering::Acquire) {
-        let mode = params
-            .get("JetlinkMode")?
-            .and_then(|v| String::from_utf8(v).ok())
-            .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(0);
-        let wants_link = matches!(mode, 1 | 2);
-        let egpu = wants_link
-            && (bool_param(&params, "UsbGpuActive")?
-                || bool_param(&params, "UsbGpuLoading")?
-                || openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))?);
-        // Before provisioning, including when the phone is already connected.
+        // Carrot: no setting gates the link; a USB host attaching starts it.
         if agnos {
-            steer_draw(&mut draw_policy, wants_link && !egpu);
-        }
-        if agnos && wants_link && !egpu {
-            let role = usb_policy::read(jetlink_power::POWER_ROLE);
-            let data = if matches!(role.as_deref(), Some("sink" | "source")) {
-                usb_policy::read(usb_policy::DATA_ROLE)
-            } else {
-                None
-            };
-            let udc_mode = usb_policy::read(usb_policy::UDC_MODE).unwrap_or_default();
-            if (role.as_deref(), data.as_deref())
-                != (
-                    port_policy.roles.0.as_deref(),
-                    port_policy.roles.1.as_deref(),
-                )
-            {
-                eprintln!(
-                    "Jetlink USB-C: power={}, data={}, UDC={}",
-                    role.as_deref().unwrap_or("unknown"),
-                    data.as_deref().unwrap_or("unknown"),
-                    udc_mode
-                );
-            }
-            let configured = usb_policy::own_host_attached();
-            port_policy.update(
-                PortInput {
-                    now: clock.elapsed().as_secs_f64(),
-                    role: role.as_deref(),
-                    data: data.as_deref(),
-                    configured,
-                    host_attached: configured,
-                    egpu,
-                    udc_mode: &udc_mode,
-                    charge: false,
-                    contract: "",
-                    hottest_c: None,
-                },
-                |action| usb_command(action.name()),
+            input_power.step_with_supply(
+                clock.elapsed().as_secs_f64(),
+                fs::read_to_string(jetlink_power::POWER_ROLE)
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                jetlink_power::read_voltage_mv(Path::new(jetlink_power::SUPPLY_VOLTAGE_MV)),
+                cut_input,
             );
-            port_active = true;
-        } else if agnos && port_active {
-            port_policy.off(|action| usb_command(action.name()));
-            tuning.update(false, usb_command);
-            port_active = false;
         }
         if failed && Instant::now() >= reconnect_at {
             failed = false;
         }
         let attached = openpilot_jetlink::physical::device_attached(transport_mode);
+        if !attached {
+            last_loss = None;
+        }
         let lost = link
             .as_ref()
             .and_then(|link| link.server.as_ref())
@@ -493,6 +417,35 @@ fn run() -> Result<(), EntryError> {
                 .ok_or(Error::Contract("owned Jetlink session missing"))?;
             let selected_tcp = current.tcp.load(Ordering::Acquire);
             let hello_failed = !current.hello.load(Ordering::Acquire);
+            if lost {
+                let lost_detail = current
+                    .server
+                    .as_ref()
+                    .and_then(|server| server.error.lock().ok().map(|v| v.clone()))
+                    .unwrap_or_default();
+                let snapshot = current
+                    .status
+                    .lock()
+                    .ok()
+                    .map(|v| v.clone())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if !lost_detail.is_empty() {
+                    openpilot_jetlink::diag::log_dedup(
+                        Some(&cache),
+                        format!(
+                            "session lost (proto=v{}, hello_failed={hello_failed}): {lost_detail}",
+                            protocol.version as u16
+                        ),
+                    );
+                    last_loss = Some((lost_detail, snapshot));
+                }
+            } else {
+                openpilot_jetlink::diag::log_dedup(
+                    Some(&cache),
+                    "usb cable detached; tearing down session",
+                );
+                last_loss = None;
+            }
             if attached && selected_tcp && current.session.configured()? {
                 // An established NCM selection never triggers a USB probe until
                 // physical detach; reconnect over the retained cable owner.
@@ -517,7 +470,15 @@ fn run() -> Result<(), EntryError> {
                     usb_probes = 0;
                     grace = Duration::from_secs(5);
                 } else if hello_failed && !selected_tcp {
+                    let prev_proto = protocol.version as u16;
                     protocol.handshake_failed();
+                    let next_proto = protocol.version as u16;
+                    if prev_proto != next_proto {
+                        openpilot_jetlink::diag::log_dedup(
+                            Some(&cache),
+                            format!("hello failed on v{prev_proto}; switching to v{next_proto}"),
+                        );
+                    }
                     usb_probes += 1;
                     if transport_mode == TransportMode::Auto
                         && protocol_setting == "auto"
@@ -533,22 +494,7 @@ fn run() -> Result<(), EntryError> {
             reconnect_at = Instant::now() + Duration::from_secs(5);
             failed = false;
         }
-        let result = if mode == 0 || egpu {
-            let result = owner.disable(|| {
-                if let Some(link) = &mut link {
-                    link.teardown()?;
-                }
-                Ok(())
-            });
-            if result.is_ok() {
-                link = None;
-                failed = false;
-                effective_transport = transport_mode;
-                usb_probes = 0;
-                grace = Duration::from_secs(5);
-            }
-            result
-        } else if attached && matches!(mode, 1 | 2) && !failed && Instant::now() >= reconnect_at {
+        let result = if attached && !failed && Instant::now() >= reconnect_at {
             if owner.enabled() {
                 if let Some(link) = &mut link {
                     if link.server.is_none() {
@@ -570,11 +516,11 @@ fn run() -> Result<(), EntryError> {
                     Err(Error::Contract("enabled gadget has no owner"))
                 }
             } else {
-                owner.enable(egpu, || {
+                owner.enable(false, || {
                     setup_gadget(effective_transport)?;
                     let session = Session::open(
-                        Path::new("/dev/ffs-carrot-jetlink"),
-                        Path::new("/sys/kernel/config/usb_gadget/carrot_jetlink"),
+                        Path::new(openpilot_jetlink::gadget::FFS_MOUNT),
+                        Path::new(openpilot_jetlink::gadget::GADGET),
                         Path::new("/sys/class/udc"),
                     )?;
                     let mut candidate = Link {
@@ -620,13 +566,14 @@ fn run() -> Result<(), EntryError> {
         } else {
             Ok(())
         };
-        if agnos && wants_link && !egpu {
-            tuning.update(true, usb_command);
-        }
         let attempt_error = result.is_err();
         if let Err(error) = result {
             failed = true;
             failure_detail = error.to_string();
+            openpilot_jetlink::diag::log_dedup(
+                Some(&cache),
+                format!("setup error: {failure_detail}"),
+            );
             reconnect_at = Instant::now() + setup_backoff(&failure_detail);
             if transport_mode == TransportMode::Auto
                 && effective_transport.composite()
@@ -657,6 +604,7 @@ fn run() -> Result<(), EntryError> {
             publish_link(
                 &socket,
                 link.as_ref(),
+                last_loss.as_ref().map(|(_, snapshot)| snapshot),
                 transport_mode,
                 if failed { "blocked" } else { "retrying" },
                 &error.to_string(),
@@ -664,7 +612,7 @@ fn run() -> Result<(), EntryError> {
         }
         if !failed && !attempt_error {
             let server = link.as_ref().and_then(|link| link.server.as_ref());
-            let detail = server
+            let mut detail = server
                 .map(|s| {
                     s.error
                         .lock()
@@ -673,7 +621,18 @@ fn run() -> Result<(), EntryError> {
                 })
                 .unwrap_or_default();
             let ready = server.is_some_and(|s| s.ready.load(Ordering::Acquire));
-            let phase = if !owner.enabled() {
+            if ready {
+                last_loss = None;
+            }
+            let retrying_loss = !owner.enabled() && attached && last_loss.is_some();
+            if retrying_loss {
+                if let Some((lost_detail, _)) = &last_loss {
+                    detail = lost_detail.clone();
+                }
+            }
+            let phase = if retrying_loss {
+                "LOST"
+            } else if !owner.enabled() {
                 "OFF"
             } else if ready {
                 "READY"
@@ -686,6 +645,7 @@ fn run() -> Result<(), EntryError> {
             publish_link(
                 &socket,
                 link.as_ref(),
+                last_loss.as_ref().map(|(_, snapshot)| snapshot),
                 transport_mode,
                 match phase {
                     "OFF" => "waiting",
@@ -700,6 +660,7 @@ fn run() -> Result<(), EntryError> {
             publish_link(
                 &socket,
                 link.as_ref(),
+                last_loss.as_ref().map(|(_, snapshot)| snapshot),
                 transport_mode,
                 "blocked",
                 &failure_detail,
@@ -710,18 +671,6 @@ fn run() -> Result<(), EntryError> {
             break;
         }
         thread::sleep(Duration::from_millis(500));
-    }
-    let wanted_at_stop = params
-        .get("JetlinkMode")?
-        .is_some_and(|value| matches!(value.as_slice(), b"1" | b"2"))
-        && !bool_param(&params, "UsbGpuActive")?
-        && !bool_param(&params, "UsbGpuLoading")?
-        && !openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))?;
-    if agnos && !wanted_at_stop {
-        // Keep the cut while the link is wanted; restore only on an empty port.
-        steer_draw(&mut draw_policy, false);
-        port_policy.off(|action| usb_command(action.name()));
-        tuning.finish(false, usb_command);
     }
     if let Some(link) = &mut link {
         link.teardown()?;
@@ -756,6 +705,7 @@ mod tests {
             setup_backoff("a USB gadget already owns the controller"),
             Duration::from_secs(2)
         );
-        assert_eq!(setup_backoff("USB mount failed"), Duration::from_secs(60));
+        // Carrot's daemon sleeps 2 s after every failed session, whatever the cause.
+        assert_eq!(setup_backoff("USB mount failed"), Duration::from_secs(2));
     }
 }

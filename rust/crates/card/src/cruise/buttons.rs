@@ -39,7 +39,19 @@ fn name(button: Button) -> &'static str {
         Button::PaddleRight => "paddleRight",
     }
 }
-fn long_speed(speed: Number, button: Button) -> Number {
+/// carrot 80844a266: the stored speed stays km/h; a long press snaps to tens
+/// in the driver's selected unit.
+fn long_speed(speed: Number, button: Button, is_metric: bool) -> Number {
+    if !is_metric {
+        const MPH: f64 = 1.609344;
+        let selected = (speed.value / MPH * 1e6).round() / 1e6;
+        let tens = if button == Button::AccelCruise {
+            (selected / 10.).floor() + 1.
+        } else {
+            (selected / 10.).ceil() - 1.
+        };
+        return Number::float(tens * 10. * MPH);
+    }
     let remainder = speed.value.rem_euclid(10.);
     speed.with_value(if button == Button::AccelCruise {
         speed.value + 10. - remainder
@@ -47,7 +59,44 @@ fn long_speed(speed: Number, button: Button) -> Number {
         speed.value - 10. + (-remainder).rem_euclid(10.)
     })
 }
+/// joongyu01 bc8ab1bf6 `_road_limit_live`: the navigation app (1, 2 with
+/// SDI) or KISA (2) keeps carrot's limit fresh, and so does an external
+/// route. 3-6 are stock-navi events (decel, section, bump, limit) that
+/// leave carrot's last value in place: tester route 505 held boot 30 under
+/// a bump event while the sign showed 50, and an old 60 on a 30 road.
+pub(super) fn road_limit_live(active_carrot: i32, external_route_active: bool) -> bool {
+    matches!(active_carrot, 1 | 2) || external_route_active
+}
 impl CruiseCarrot {
+    /// joongyu01/carrot-wip-dev `_live_road_limit`: the road limit only
+    /// while a source is live (the car reports one this cycle, or the
+    /// navigation app / KISA does). A stale value once engaged SET- at 30
+    /// from 100 km/h. Otherwise the sign the cluster shows: on LinkClass
+    /// 0/5 roads the car reports no road limit at all (0 without a sign).
+    pub(super) fn live_road_limit(&self, cs: car_state::Reader<'_>) -> f64 {
+        let live = cs.get_speed_limit() > 0. || self.s.road_limit_live;
+        if live && self.s.n_road_limit_speed > 0. {
+            self.s.n_road_limit_speed
+        } else {
+            self.s.cluster_limit_kph
+        }
+    }
+
+    /// `_update_cluster_limit`, every 10 ms. The cluster blanks its limit
+    /// sign at pull-outs and junctions while the road is the same, so the
+    /// last sign is kept for 150 m of travel; a stop never expires it.
+    pub(super) fn update_cluster_limit(&mut self, sign: f64, v_ego: f64) {
+        if sign > 0. {
+            self.s.cluster_limit_kph = sign.round_ties_even();
+            self.s.cluster_limit_hold_m = 150.;
+        } else if self.s.cluster_limit_hold_m > 0. {
+            self.s.cluster_limit_hold_m -= v_ego.max(0.) * 0.01;
+            if self.s.cluster_limit_hold_m <= 0. {
+                self.s.cluster_limit_kph = 0.;
+            }
+        }
+    }
+
     fn prepare_buttons(
         &mut self,
         cs: car_state::Reader<'_>,
@@ -60,7 +109,7 @@ impl CruiseCarrot {
             if REMOTE_BUTTONS.contains(&base) {
                 let bt = remote_button(base).ok_or(Error::Numeric)?;
                 if [Button::AccelCruise, Button::DecelCruise].contains(&bt) {
-                    speed = long_speed(speed, bt);
+                    speed = long_speed(speed, bt, self.s.is_metric);
                 }
                 return Ok((speed, bt, true));
             }
@@ -121,7 +170,7 @@ impl CruiseCarrot {
                     && !self.s.long_pressed
                     && [Button::AccelCruise, Button::DecelCruise].contains(&bt)
                 {
-                    speed = long_speed(speed, bt);
+                    speed = long_speed(speed, bt, self.s.is_metric);
                     button = bt;
                 } else if !self.s.long_pressed {
                     if bt == Button::AccelCruise {
@@ -162,7 +211,7 @@ impl CruiseCarrot {
             self.s.long_pressed = true;
             let bt = Button::try_from(self.s.button_prev)?;
             if [Button::AccelCruise, Button::DecelCruise].contains(&bt) {
-                speed = long_speed(speed, bt);
+                speed = long_speed(speed, bt, self.s.is_metric);
                 button = bt;
                 if self.s.button_long_time == 0 {
                     return Err(Error::Numeric);
@@ -231,7 +280,10 @@ impl CruiseCarrot {
                     }
                 }
                 ("SPEED", arg) => {
-                    if let Some(value) = super::integer::command_speed(arg)? {
+                    // carrot's `int(self.carrot_arg)` raised on a non-numeric
+                    // argument and took card (and vehicle control) down; a
+                    // malformed remote command is ignored instead.
+                    if let Some(value) = super::integer::command_speed(arg).ok().flatten() {
                         speed = Number::int(value);
                         self.add_log(&format!("Cruise speed set to {speed} (carrot command)"));
                     }
@@ -257,6 +309,54 @@ impl CruiseCarrot {
         if self.commands.is_repeat && !enabled {
             remote = None;
         }
+        let voice = {
+            let minimum = self.s._cruise_speed_min.max(if self.pcm_cruise {
+                30.
+            } else {
+                self.s._cruise_speed_min
+            });
+            let current = speed.value;
+            let allowed = self.assistant_speed_valid
+                && cs.get_can_valid()
+                && enabled
+                && self.long_active
+                && self.openpilot_longitudinal
+                && cs.get_cruise_state()?.get_available()
+                && cs.get_gear_shifter()? == car_state::GearShifter::Drive
+                && !(cs.get_brake_pressed()
+                    || cs.get_gas_pressed()
+                    || !cs.get_button_events()?.is_empty()
+                    || remote.is_some()
+                    || self.s.button_cnt != 0
+                    || self.s._hold_interlock_active)
+                && self.s._soft_hold_active == 0
+                && minimum <= current
+                && current <= self.s._cruise_speed_max
+                && !(self.pcm_cruise
+                    && (self.s.speed_from_pcm == 1
+                        || (self.s.speed_from_pcm == 3 && self.brand == "toyota")))
+                && self.s.carrot_cmd_index_last == self.s.carrot_cmd_index;
+            let gap_state = match (self.int("LongitudinalPersonality"), self.gap_levels()) {
+                (Ok(p), Ok(levels)) => Some((p + 1, levels)),
+                _ => None,
+            };
+            self.assistant_speed.read(
+                now,
+                allowed,
+                current,
+                minimum,
+                self.s._cruise_speed_max,
+                gap_state,
+            )
+        };
+        if let Some(gap) = voice.as_ref().and_then(|v| v.gap_target) {
+            // carrot 5a745f058: a voice gap level, verified by finish().
+            self.put("LongitudinalPersonality", (gap - 1).to_string());
+        }
+        if voice.as_ref().is_some_and(|v| v.action == "speed_up") {
+            // Same RES/+ handling, without driver-attention input.
+            remote = Some("accelCruise".to_owned());
+        }
         let (button_speed, button, long) = self.prepare_buttons(cs, speed, remote.as_deref())?;
         let remote_enable = remote.as_deref().is_some_and(|r| {
             [
@@ -269,6 +369,11 @@ impl CruiseCarrot {
         }) && !enabled
             && !(remote.as_deref() == Some("decelCruise") && self.s._soft_hold_active > 0);
         let (mut speed, button, long) = self.carrot_command(speed, button, long)?;
+        if let Some(target) = voice.as_ref().and_then(|v| v.target) {
+            speed = Number::float(target);
+            self.s._pause_auto_speed_up = true;
+            self.s._v_cruise_kph_at_brake = Number::int(0.);
+        }
         if [
             Button::AccelCruise,
             Button::DecelCruise,
@@ -278,6 +383,7 @@ impl CruiseCarrot {
         .contains(&button)
         {
             self.s._paddle_decel_active = false;
+            self.s._paddle_resume_kph = 0.;
             if self.s.auto_cruise_control_cancel_timer > 0 {
                 self.add_log(&format!(
                     "AutoCruiseControl cancel timer RESET {}",
@@ -315,6 +421,12 @@ impl CruiseCarrot {
                         self.s._soft_hold_active = 0;
                     } else if self.s.carrot_cruise_active {
                         self.s._v_cruise_kph_at_brake = Number::int(0.);
+                    } else if !enabled && self.s.last_engaged_kph.value > 0. {
+                        // joongyu01 `_last_engaged_kph`: a RES+ engage
+                        // returns to the set speed last used while engaged,
+                        // not to a road limit.
+                        speed = self.s.last_engaged_kph;
+                        self.s._v_cruise_kph_at_brake = Number::int(0.);
                     } else if self.s._cruise_ready
                         || !enabled
                         || cs.get_cruise_state()?.get_standstill()
@@ -327,6 +439,13 @@ impl CruiseCarrot {
                             speed = Number::int(self.s.v_ego_kph_set.max(self.s._cruise_speed_min));
                             self.s._cruise_speed_initialized = true;
                             self.add_log(&format!("{speed} Cruise resume from current speed"));
+                        }
+                        // AutoRoadSpeedOnEngage: engaging with RES/+ below
+                        // the road speed limit starts at the limit;
+                        // afterwards it is not followed.
+                        let road_limit = self.live_road_limit(cs);
+                        if self.s.auto_road_speed_on_engage && !enabled && road_limit > 0. {
+                            speed = speed.max(Number::int(road_limit));
                         }
                     } else {
                         self.s._v_cruise_kph_at_brake = Number::int(0.);
@@ -356,7 +475,19 @@ impl CruiseCarrot {
                         || (self.s.v_ego_kph_set > speed.value + 2.
                             && [2, 3].contains(&self.s._cruise_button_mode))
                     {
-                        speed = Number::int(self.s.v_ego_kph_set.max(self.s._cruise_speed_min));
+                        // AutoRoadSpeedOnEngage: a SET- engage starts at the
+                        // road speed limit (at a stop the current speed gave
+                        // 5 km/h). Off: the current speed.
+                        let road_limit = if !enabled && self.s.auto_road_speed_on_engage {
+                            self.live_road_limit(cs)
+                        } else {
+                            0.
+                        };
+                        speed = Number::int(if road_limit > 0. {
+                            road_limit
+                        } else {
+                            self.s.v_ego_kph_set.max(self.s._cruise_speed_min)
+                        });
                     } else if [0, 1].contains(&self.s._cruise_button_mode) {
                         speed = button_speed;
                     } else if self.s.v_ego_kph_set < 1. {
@@ -372,17 +503,8 @@ impl CruiseCarrot {
                     self.s._cruise_speed_initialized = true;
                 }
                 Button::GapAdjustCruise => {
-                    let maximum = match self.int("LongitudinalPersonalityMax")? {
-                        3 => 3,
-                        4 => 4,
-                        _ => 3,
-                    };
-                    let requested = self.int("CruiseGapLevels")?;
-                    let mut levels = if requested > 0 {
-                        requested.max(2).min(maximum)
-                    } else {
-                        maximum
-                    };
+                    let maximum = self.gap_maximum()?;
+                    let mut levels = self.gap_levels()?;
                     if !self.openpilot_longitudinal {
                         levels = maximum;
                     }
@@ -405,10 +527,12 @@ impl CruiseCarrot {
                     match self.s._lfa_button_mode {
                         0 => {
                             self.s._lat_enabled = !self.s._lat_enabled;
+                            // carrot's `"Lateral " + "enabled" if ... else "disabled"`
+                            // dropped the prefix by precedence.
                             self.add_log(if self.s._lat_enabled {
                                 "Lateral enabled"
                             } else {
-                                "disabled"
+                                "Lateral disabled"
                             });
                         }
                         2 => self.s.carrot_cruise_active = true,
@@ -420,7 +544,7 @@ impl CruiseCarrot {
                     self.s._paddle_decel_active = false;
                     if self.s._cancel_button_mode == 1 {
                         self.s._lat_enabled = false;
-                        self.add_log("disabled");
+                        self.add_log("Lateral disabled");
                     }
                     self.s._cruise_cancel_state = true;
                 }
@@ -460,7 +584,7 @@ impl CruiseCarrot {
                     self.s._cruise_cancel_state = true;
                     self.s._lat_enabled = false;
                     self.s._paddle_decel_active = false;
-                    self.add_log("disabled");
+                    self.add_log("Lateral disabled");
                 }
                 Button::Unknown
                 | Button::LeftBlinker
@@ -477,19 +601,28 @@ impl CruiseCarrot {
         if remote.as_deref() == Some("carrotCruise") {
             self.s.carrot_cruise_active = true;
         } else if remote.as_deref() == Some("paddleDecel") {
-            self.control(
-                -2,
-                CancelTimer::Bypass,
-                "Cruise off & Ready (Bluetooth paddle)",
-                false,
-                false,
-            );
-            self.s._paddle_decel_active = true;
+            if self.s.paddle_highway {
+                self.add_log("Paddle stop ignored (highway)");
+            } else {
+                self.control(
+                    -2,
+                    CancelTimer::Bypass,
+                    "Cruise off & Ready (Bluetooth paddle)",
+                    false,
+                    false,
+                );
+                self.s._paddle_decel_active = true;
+            }
         } else if self.s._paddle_mode > 0
             && [Button::PaddleLeft, Button::PaddleRight].contains(&button)
         {
             if self.s._paddle_mode == 3 {
                 self.s.carrot_cruise_active = true;
+            } else if self.s._paddle_mode == 2 && self.s.paddle_highway {
+                // Stop requests are for city lights, not motorways.
+                self.add_log("Paddle stop ignored (highway)");
+            } else if self.s._paddle_mode == 2 && button == Button::PaddleRight {
+                speed = self.cancel_paddle_stop(enabled, speed);
             } else {
                 self.control(
                     -2,
@@ -543,5 +676,150 @@ impl CruiseCarrot {
             }
         }
         Ok(speed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Button, Number};
+
+    #[test]
+    fn a_malformed_speed_command_is_ignored_instead_of_failing_the_frame() {
+        let mut c = super::super::pedals::tests::cruise();
+        for (arg, expected) in [("RESET", 80.), ("", 80.), ("120", 120.), ("250", 80.)] {
+            c.s.carrot_cmd = "SPEED".into();
+            c.s.carrot_arg = arg.into();
+            c.s.carrot_cmd_index += 1;
+            let (speed, _, _) = c
+                .carrot_command(Number::int(80.), Button::Unknown, false)
+                .unwrap_or_else(|e| panic!("{arg:?}: {e:?}"));
+            assert_eq!(speed.value, expected, "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn the_road_limit_counts_only_while_a_source_is_live() {
+        // joongyu01/carrot-wip-dev `_live_road_limit` (AutoRoadSpeedOnEngage).
+        let mut c = super::super::pedals::tests::cruise();
+        let mut message = capnp::message::Builder::new_default();
+        let mut cs = message.init_root::<super::car_state::Builder<'_>>();
+        c.s.n_road_limit_speed = 80.;
+        assert_eq!(
+            c.live_road_limit(cs.reborrow_as_reader()),
+            0.,
+            "stale: the boot value or the last motorway limit"
+        );
+        c.s.road_limit_live = true;
+        assert_eq!(c.live_road_limit(cs.reborrow_as_reader()), 80.);
+        c.s.road_limit_live = false;
+        cs.set_speed_limit(50.);
+        assert_eq!(
+            c.live_road_limit(cs.reborrow_as_reader()),
+            80.,
+            "the car reports a limit this cycle"
+        );
+        c.s.n_road_limit_speed = 0.;
+        assert_eq!(c.live_road_limit(cs.reborrow_as_reader()), 0.);
+        // No live source: the sign the cluster shows; live sources stay first.
+        c.s.cluster_limit_kph = 50.;
+        assert_eq!(c.live_road_limit(cs.reborrow_as_reader()), 50.);
+        c.s.n_road_limit_speed = 60.;
+        assert_eq!(c.live_road_limit(cs.reborrow_as_reader()), 60.);
+        cs.set_speed_limit(0.);
+        assert_eq!(
+            c.live_road_limit(cs.reborrow_as_reader()),
+            50.,
+            "the road limit went stale"
+        );
+    }
+
+    /// joongyu01 test_only_navigation_or_kisa_make_carrot_road_limit_live.
+    #[test]
+    fn only_navigation_or_kisa_make_the_carrot_road_limit_live() {
+        for (active, external, live) in [
+            (0, false, false),
+            (1, false, true), // navigation app (1, 2 with SDI) / KISA (2)
+            (2, false, true),
+            (3, false, false), // stock-navi events keep an old value
+            (4, false, false),
+            (5, false, false),
+            (6, false, false),
+            (5, true, true), // an external route owns the limit during a bump event
+        ] {
+            assert_eq!(
+                super::road_limit_live(active, external),
+                live,
+                "{active} {external}"
+            );
+        }
+    }
+
+    /// joongyu01 test_model_speed_cap_uses_the_live_limit_or_the_cluster_sign
+    /// (tester route 505, ApplyModelSpeed 110).
+    #[test]
+    fn the_model_speed_cap_uses_the_live_limit_or_the_cluster_sign() {
+        let mut message = capnp::message::Builder::new_default();
+        let cs = message.init_root::<super::car_state::Builder<'_>>();
+        for (road, sign, live, expected) in [
+            (30., 50., false, 55.), // a bump event kept boot 30, the sign shows 50 (was 33)
+            (60., 30., false, 33.), // an old 60 on a 30 road (was 66)
+            (60., 0., false, 66.),  // nothing else known: carrot's value as before
+            (40., 60., true, 44.),  // a live navi/car limit stays first
+        ] {
+            let mut c = super::super::pedals::tests::cruise();
+            c.s.n_road_limit_speed_last = road;
+            c.s.n_road_limit_speed = road;
+            c.s.apply_model_speed = 1.1;
+            c.s.model_v_kph = 100.;
+            c.s.road_limit_live = live;
+            c.s.cluster_limit_kph = sign;
+            c.s.speed_up_limit = c.live_road_limit(cs.reborrow_as_reader());
+            let speed = c.auto_speed_up(Number::float(20.)).value;
+            assert!(
+                (speed - expected).abs() < 1e-9,
+                "{road} {sign} {live}: {speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cluster_sign_is_held_150_m_after_it_blanks_and_not_by_time() {
+        let mut c = super::super::pedals::tests::cruise();
+        c.update_cluster_limit(50., 10.);
+        assert_eq!(c.s.cluster_limit_kph, 50.);
+        for _ in 0..1000 {
+            c.update_cluster_limit(0., 0.); // a stop never expires the sign
+        }
+        assert_eq!(c.s.cluster_limit_kph, 50.);
+        for _ in 0..1490 {
+            c.update_cluster_limit(0., 10.); // 149 m at 10 m/s, 100 Hz
+        }
+        assert_eq!(c.s.cluster_limit_kph, 50.);
+        for _ in 0..20 {
+            c.update_cluster_limit(0., 10.); // past 150 m
+        }
+        assert_eq!(c.s.cluster_limit_kph, 0.);
+        c.update_cluster_limit(40., 10.); // a new sign replaces it at once
+        assert_eq!(c.s.cluster_limit_kph, 40.);
+    }
+}
+
+impl CruiseCarrot {
+    fn gap_maximum(&self) -> Result<i32, Error> {
+        Ok(match self.int("LongitudinalPersonalityMax")? {
+            4 => 4,
+            _ => 3,
+        })
+    }
+
+    /// carrot `cruise_gap_levels`: the configured number of gap levels.
+    fn gap_levels(&self) -> Result<i32, Error> {
+        let maximum = self.gap_maximum()?;
+        let requested = self.int("CruiseGapLevels")?;
+        Ok(if requested > 0 {
+            requested.max(2).min(maximum)
+        } else {
+            maximum
+        })
     }
 }

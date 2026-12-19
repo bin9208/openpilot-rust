@@ -1,5 +1,7 @@
 # Carrot Web User Guide
 
+For Android device discovery and the ChatGPT voice setting assistant, see the [CarrotAssist guide](carrot-assist.md). Live setting reads and changes require both local device permission and ChatGPT connection authorization.
+
 [한국어](../ko/carrot-web.md)
 
 Carrot Web is a local web interface for viewing and managing carrotpilot from a phone, tablet, or PC connected to the same network as the device. It provides driving status, settings, logs, updates, and diagnostic tools.
@@ -39,7 +41,7 @@ The Drive page displays live video and driving state. Its usual layout contains 
 
 ### Live video and HUD
 
-With `CarrotVisionEnabled` on, you can start the web camera view while the external HUD is enabled. Simultaneous video use may increase device load; if video stutters, stop the web camera view and compare.
+With `CarrotVisionEnabled` on, you can start the web camera view while the external HUD is enabled. The camera selector in the camera view offers the road and wide cameras; the device default is `CarrotVisionCamera` (0 road, 1 wide). Without a wide camera, or when its video does not arrive, the view returns to the road camera. The driver camera is not offered because the view needs no login on the same network. Simultaneous video use may increase device load; if video stutters, stop the web camera view and compare.
 
 - Select `Start Drive Vision` to begin connecting to the camera stream.
 - The HUD may show vehicle speed, set speed, speed limit, following gap, lead vehicle, and driving alerts.
@@ -228,3 +230,75 @@ If only video is missing, check whether another browser owns the stream, whether
 - [Speed and Deceleration](speed-deceleration.md)
 - [Cruise and Following Gap](cruise-gap.md)
 - [Radar Tracks and Corner Radar](radar.md)
+
+### External driving model selection (`carrot-wip`)
+
+In Tools, choose N16 Nav, Flip Flop, Light speed or Light speed 2 under **External driving model**. The choice saves automatically.
+The choice applies to both eGPU and Jetson. "Internal model" in the same dialog picks the model the comma itself runs: CD210 (default), Cheddar, POPv2, North Dakota, DTR6 or Scarab. POPv2 combines CD210's vision with a different comma policy (sunnypilot "Pop Model v2"). North Dakota is comma's April 2024 model, run as the 2024 openpilot ran it: 20 Hz history and steering from the model's own desired curvature (acceleration still follows the plan). It is two years older than the other models and has not been driven on this port yet. DTR6 is comma's "Down To Ride" model of August 2025 (sunnypilot "Down to Ride v6"), run with the 2025 openpilot's history (20 Hz, every fourth entry) and steering from the plan; not driven on this port yet either. Scarab is the on-device model of openpilot 1.0 (December 2026), the same file as carrot-wip's Scarab; it steers and accelerates from the model's own action output. On recorded drives, compared with external models (not with the other internal ones), it passed stopped cars with more room but ran closer to the inside of curves and turned weakly at low-speed intersections; not driven on this port yet. It changes at the next ignition. While a model other than CD210 drives, a white badge (`CHEDDAR`, `POPV2`, `ND`, `DTR6`, `SCARAB`) shows at the top right of the driving view. If the chosen model cannot be loaded, the drive runs on CD210, a red badge (for example `POPV2 ERROR`) shows, and this dialog reports "Last drive ran: CD210 · POPv2 could not be loaded" with the reason. A model not installed on the device is shown as "not installed" and cannot be chosen.
+Saving does not switch a running model. With ignition off and internet available, reboot
+both comma and Jetson to download, verify, and apply the choice. A new Jetson model also
+needs engine preparation. The eGPU downloads the official precompiled PKL without
+recompiling the driving model itself. At ignition the drive starts at once on the internal model
+while the eGPU model loads in the background (yellow `eGPU` badge). Once it is ready, the eGPU
+takes over when the car is stopped or the driver steers, and openpilot is not in control (green badge).
+
+A Jetlink App (Android tablet or phone) takes the choice at its next connection, without a reboot.
+The comma sends the choice while parked (ignition off) or with the ignition on in **P, stopped and not
+engaged**, and uploads the model over the cable when the App lacks it. In cars whose comma is powered
+from the harness and turns off with the ignition, choose in P. With the tablet already connected the
+link rejoins once within a second of choosing in P. During the upload and the App's engine preparation
+the comma drives on its internal model; while driving the App keeps the model it runs.
+
+`NOO supported` identifies models accepting route images and navigation inputs. Currently
+N16 supports these inputs; Flip Flop, Light speed and Light speed 2 do not. This label does not establish current
+route validity or driving performance. MD v3 has been retired from the list. Flip Flop uses
+the official ONNX replaced on 2026-10-24; its hash differs from the historical MD v3 ONNX.
+
+Choose a model in the dropdown to save it for the next reboot. The list is maintained by
+the developers; user hide, delete and restore controls are not available. Catalog updates
+arrive through Git Pull. Retired choices disappear from the list and their unused files
+are cleaned up automatically while offroad. A running retired model remains protected
+until the next boot selects the default and delivery switches the installed active model.
+Jetson cleanup waits for an offroad connection and preserves an ONNX used by any available
+model. Only the selected model is loaded into GPU memory.
+
+A USB-connected Jetson Orin has its own **Jetson Orin USB · reconnect after parking** choice in the same
+window: Existing connection, N16 Nav, N16 KR v8 (trial), N16 KR v9 (trial), or LS2 Nav v2 A0 (trial). Choose
+while parked (ignition off or in P) to reconnect automatically, or replug the USB cable to apply it. When the
+Jetson cache lacks the model, the comma downloads and verifies the ONNX from the NAS link while parked, uploads
+it over USB, and waits for the Jetson to build its engine. While driving, if the Jetson holds a different model,
+the comma does not connect and drives on the internal model. "Sent to Jetlink host" shows the choice; the
+connection card below shows the model the Jetson actually loaded (checked by hash), live preparation progress,
+and any failure reason (also recorded in `/data/jetlink/jetlink.log` and tmux diagnostic uploads). Before the
+reconnect the choice reads "waiting for reconnect". On the comma four driving screen, three lines beside the
+clock show the connected model (green), the frame latency (green up to 50 ms, red above) and the comma CPU
+temperature and usage.
+
+### Navigation map and destination search (`/navigation`)
+
+Open it with **Nav Map / 지도 검색** on the main page. With a Mapbox Public key saved under Settings → Network,
+search for a destination and select it. The selected place is used only for the current drive and is cleared
+when the drive ends or the device restarts; **Clear Mapbox destination** clears it at once.
+
+External navigation (such as the Carrot navigation app) takes priority while it is connected. Without it, the
+comma computes the route with Mapbox and publishes its guidance, which, with the route map, feeds a navigation
+model such as N16 directly. NOO therefore works from a destination chosen on the web, without a phone app. The
+position is the phone's while it is fresh, otherwise the freshest GPS fix, and the last position is kept while
+the car stands in P.
+
+While a navigation model drives, a `NOO` badge shows beside the model badge on the device's driving screen (C3 and
+C4) and beside the temperature at the bottom left of Carrot Vision. **Green** means the route map reaches the model,
+**white text** that it waits without a destination, and **orange text** that guidance is running but no route map
+reaches the model. It stays hidden while the internal model drives and while Carrot Vision plays a replay.
+
+The left panel shows the black-and-white route map the navigation model receives. It is rendered only while
+this page is open, Cluster HUD mode is `7`, or a navigation model or eGPU uses it. Without a destination, a
+position or guidance, the page shows why.
+
+`MapCarHeading` (default `2`) heads this map along the car's own heading (`3` computes that heading from the IMU yaw); the position stays on the route as in
+the original. The original (`0`) heads the map along the route 50 m behind and ahead, so the map turns toward a
+turn up to 50 m before the car does and stops matching the road in the camera. On logged drives the car
+heading cut N16's (without desire) position error 4 s into a turn from 3.61 m to 3.27 m. Below about 11 km/h or
+without a GPS heading the original pose is used. A first version also placed the map at the car's GPS fix;
+where the route ran 4-20 m beside the car, as over an overpass, the route line appeared off to the side and the
+model tried to move lanes toward it (Seoul round-trip log).
