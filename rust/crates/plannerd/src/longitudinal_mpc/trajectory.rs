@@ -73,6 +73,11 @@ const MODEL_LEAD_ACCEL_MAX: f64 = 2.;
 const FALLBACK_ACCEL: [f64; 2] = [2.5, 3.5];
 /// comma `ACCEL_MIN` magnitude used to judge how hard the radar lead makes us brake.
 const FALLBACK_BRAKE: f64 = 3.5;
+/// Measured lead speed (m/s) up to which the lead counts as standing, and from which the
+/// forecast is used in full. A forecast alone must not drive a standing lead away: at a light
+/// turning green the model expected the queue to move, the stop was released and the car crept
+/// 1.3 m towards a lead that left 3.5 s later (route 00000d27 segs 6 and 11).
+const STANDING_LEAD: [f64; 2] = [0.3, 1.];
 
 fn model_time_interp(time: f64, values: &[f64; 6]) -> f64 {
     if time <= MODEL_LEAD_TIMES[0] {
@@ -106,8 +111,9 @@ fn integrate(distance: f64, speed: f64, acceleration: &[f64; 13]) -> [[f64; 2]; 
 /// model forecast, with the radar's present acceleration as a residual fading over 2 s.
 /// When the radar lead alone would need 2.5–3.5 m/s² of braking, the trajectory blends back
 /// to whichever of radar/fused is closer, so a model that expects the lead to pull away can
-/// never soften a hard stop. Without a radar-confirmed lead (status, model_prob > 0.5) or a
-/// usable forecast this is exactly `lead`.
+/// never soften a hard stop. The same blend holds a standing lead in place until the radar
+/// sees it move (`STANDING_LEAD`). Without a radar-confirmed lead (status, model_prob > 0.5)
+/// or a usable forecast this is exactly `lead`.
 pub fn fused_lead(
     lead_data: &Lead,
     forecast: Option<&[f64]>,
@@ -151,6 +157,12 @@ pub fn fused_lead(
         0.,
         1.,
     );
+    let standing = clip(
+        (STANDING_LEAD[1] - speed) / (STANDING_LEAD[1] - STANDING_LEAD[0]),
+        0.,
+        1.,
+    );
+    let weight = weight.max(standing);
     if weight > 0. {
         for (row, radar_row) in fused.iter_mut().zip(radar.iter()) {
             let fused_comfort = row[0] + stopped_equivalence(row[1]);
@@ -290,6 +302,24 @@ mod tests {
         assert_eq!(wild, capped);
         assert!((31.0..=35.5).contains(&capped[12][1]), "{}", capped[12][1]);
         assert_eq!(TIMES[12], 10.);
+    }
+
+    #[test]
+    fn a_forecast_does_not_drive_a_standing_lead_away() {
+        use super::{fused_lead, lead};
+        // Route 00000d27 seg 6, 31 s: green light, lead standing 3.8 m ahead.
+        let leaving = [-0.04, 1.24, 1.44, 1.16, 0.89, 0.72];
+        let standing = radar_lead(3.8, 0., 0.);
+        assert_eq!(
+            fused_lead(&standing, Some(&leaving), 0., 5.5).0,
+            lead(&standing, 0.).0
+        );
+        // Once the radar sees it move the forecast is used, in full from 1 m/s.
+        let end = |speed: f64| {
+            let moving = radar_lead(4., speed, 0.);
+            fused_lead(&moving, Some(&leaving), 0., 5.5).0[12][0] - lead(&moving, 0.).0[12][0]
+        };
+        assert!(end(0.3) < 1e-9 && end(0.65) > 5. && end(1.) > 1.9 * end(0.65));
     }
 
     #[test]

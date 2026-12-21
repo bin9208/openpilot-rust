@@ -13,6 +13,7 @@ use openpilot_runtime_core::filters::FirstOrderFilter;
 use std::path::Path;
 
 mod coasting;
+mod model_action;
 mod target;
 mod update;
 

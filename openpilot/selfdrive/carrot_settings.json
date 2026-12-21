@@ -440,7 +440,8 @@
                 "StopGoLongAssist",
                 "StopGoStopStrength",
                 "StopGoStartStrength",
-                "LongModelLeadTraj"
+                "LongModelLeadTraj",
+                "LongModelAction"
               ]
             },
             {
@@ -4731,6 +4732,22 @@
       "min": 0,
       "max": 1,
       "default": 1,
+      "unit": 1
+    },
+    {
+      "group": "차량간격",
+      "name": "LongModelAction",
+      "title": "모델 가감속 반영: 0끔 1정차유지 2감속까지",
+      "descr": "주행 모델이 직접 내는 가감속 출력(action)을 롱컨에 씁니다. Springbock 같은 openpilot 1.0 모델은 이 출력을 따로 학습했습니다. 모델은 차를 더 천천히 가게만 할 수 있고, 더 빠르게 만들지는 않습니다.\n0: 끔 (모델 출력을 쓰지 않음)\n1: 정차 유지 (앞차 뒤에 서 있을 때, 모델이 출발하라고 할 때까지 기다림. 앞차가 1 m/s 이상으로 떠나면 바로 따라감)\n2: 정차 유지 + 감속 (주행 중에도 모델이 더 낮은 가속도를 내면 그 값을 따름. 앞차가 없는 정차에서도 모델이 가라고 해야 출발하며, 가속 페달로 언제든 출발)",
+      "egroup": "FDIST",
+      "etitle": "Model acceleration output: 0 off, 1 hold stops, 2 braking too",
+      "edescr": "Uses the acceleration the driving model puts out itself (action). openpilot 1.0 models such as Springbock are trained for it. The model can only make the car slower, never faster.\n0: Off (output not used)\n1: Hold stops (standing behind a lead, wait until the model asks to go; a lead leaving at 1 m/s or more is followed at once)\n2: Hold stops + braking (while driving, follow the model whenever it asks for less acceleration. Without a lead the car also starts only when the model asks to go; the accelerator always starts it)",
+      "cgroup": "跟车距离",
+      "ctitle": "使用模型加减速输出：0关闭 1保持停车 2含减速",
+      "cdescr": "在纵向控制中使用驾驶模型自身输出的加减速 (action)。Springbock 等 openpilot 1.0 模型专门训练了该输出。模型只会让车更慢，不会更快。\n0: 关闭 (不使用模型输出)\n1: 保持停车 (停在前车后方时，等到模型要求起步；前车以 1 m/s 以上离开时立即跟随)\n2: 保持停车 + 减速 (行驶中模型要求更低加速度时跟随模型。没有前车时也要等模型要求起步，踩油门可随时起步)",
+      "min": 0,
+      "max": 2,
+      "default": 0,
       "unit": 1
     },
     {

@@ -244,6 +244,7 @@ impl LongitudinalPlanner {
             },
             mono_clock,
         );
+        self.apply_model_action(input, carrot, reset);
         if let Some(decision) = self.stop_line_decision.clone().filter(|d| d.active) {
             self.coasting_target = 0.;
             self.coasting.reset();
