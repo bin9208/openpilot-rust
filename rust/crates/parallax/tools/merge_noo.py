@@ -30,27 +30,39 @@ def load(name, stream):
 
 
 def positive_gathers(model):
-    """Writes negative constant Gather indices from the front.
+    """Write constant Gather and GatherND indices from the front.
 
     Jetlink's Snapdragon preparation does this only where the graph names the
     input's shape, and the add-ons carry none. Left at -1, the Hexagon NPU read
     index 0, the oldest frame, for the turn pass's plan and steering, and the
-    steering stood still on every road.
+    steering stood still on every road. Also keep the nine temporal lookups
+    for vision, map and navigation explicit on the phone. Those are GatherND
+    nodes, which the Snapdragon preparation does not rewrite.
     """
     shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
               for v in onnx.shape_inference.infer_shapes(model).graph.value_info}
     graph = model.graph
     constants = {v.name: v for v in graph.initializer}
     for node in graph.node:
-        if node.op_type != "Gather" or node.input[1] not in constants:
+        if node.op_type not in ("Gather", "GatherND") or node.input[1] not in constants:
             continue
         index = numpy_helper.to_array(constants[node.input[1]])
         if not index.size or index.min() >= 0:
             continue
-        axis = next((a.i for a in node.attribute if a.name == "axis"), 0)
+        if node.op_type == "GatherND":
+            # The pinned add-ons use one index per tuple into the leading
+            # dimension. Do not flatten or silently remap other layouts.
+            batch = next((a.i for a in node.attribute if a.name == "batch_dims"), 0)
+            if batch != 0 or index.shape[-1] != 1:
+                raise ValueError(f"Unexpected GatherND layout for {node.name}")
+            axis = 0
+        else:
+            axis = next((a.i for a in node.attribute if a.name == "axis"), 0)
         size = shapes[node.input[0]][axis]
         if size <= 0:
             raise ValueError(f"Unknown size for {node.name}")
+        if index.min() < -size or index.max() >= size:
+            raise ValueError(f"Out-of-range index for {node.name}")
         name = node.output[0] + "__index"
         graph.initializer.append(numpy_helper.from_array(np.where(index < 0, index + size, index), name))
         node.input[1] = name
