@@ -29,6 +29,34 @@ def load(name, stream):
     return onnx.load_from_string(data)
 
 
+def positive_gathers(model):
+    """Writes negative constant Gather indices from the front.
+
+    Jetlink's Snapdragon preparation does this only where the graph names the
+    input's shape, and the add-ons carry none. Left at -1, the Hexagon NPU read
+    index 0, the oldest frame, for the turn pass's plan and steering, and the
+    steering stood still on every road.
+    """
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
+              for v in onnx.shape_inference.infer_shapes(model).graph.value_info}
+    graph = model.graph
+    constants = {v.name: v for v in graph.initializer}
+    for node in graph.node:
+        if node.op_type != "Gather" or node.input[1] not in constants:
+            continue
+        index = numpy_helper.to_array(constants[node.input[1]])
+        if not index.size or index.min() >= 0:
+            continue
+        axis = next((a.i for a in node.attribute if a.name == "axis"), 0)
+        size = shapes[node.input[0]][axis]
+        if size <= 0:
+            raise ValueError(f"Unknown size for {node.name}")
+        name = node.output[0] + "__index"
+        graph.initializer.append(numpy_helper.from_array(np.where(index < 0, index + size, index), name))
+        node.input[1] = name
+    return model
+
+
 def build(stock, turn, curb):
     graph = stock.graph
     graph.node[-1].output[0] = "v8/stock"
@@ -91,7 +119,7 @@ def build(stock, turn, curb):
                   noo_steer=slice(22206, 22207), noo_curb=slice(22207, 22240))
     meta.value = base64.b64encode(pickle.dumps(slices, protocol=4)).decode()
     stock.metadata_props.add(key="noo_v8_schema", value="springbock-noo-v8-addons-1")
-    return stock
+    return positive_gathers(stock)
 
 
 if __name__ == "__main__":
