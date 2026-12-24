@@ -6,16 +6,26 @@ pub struct CarState {
     pub steer_rate: f64,
     pub steer_torque: f64,
     pub steering_pressed: bool,
+    /// Either indicator lamp.
+    pub blinker: bool,
     pub can_valid: bool,
+    pub can_timeout: bool,
+    pub drive: bool,
+    pub parking_brake: bool,
+    pub brake_hold: bool,
     pub driving_gear: bool,
     pub lat_enabled: bool,
     pub fault_temporary: bool,
     pub fault_permanent: bool,
     pub standstill: bool,
+    /// carState.paddlePause: the car is not applying our accel (held paddle).
+    pub paddle_pause: bool,
     pub brake: bool,
     pub gas: bool,
     pub soft_hold: bool,
     pub carrot_cruise: bool,
+    pub parallax_auto: u8,
+    pub cancel: bool,
     pub cruise_enabled: bool,
     pub cruise_standstill: bool,
     pub cruise: f64,
@@ -33,11 +43,14 @@ pub struct TorqueParameters {
 }
 #[derive(Default)]
 pub struct Selfdrive {
+    pub current: bool,
     pub enabled: bool,
     pub active: bool,
     pub soft_disabling: bool,
     pub personality: u16,
     pub visual_alert: u16,
+    /// `alertType` ("eventName/eventType"), for the CCNC cluster texts.
+    pub alert_type: String,
 }
 #[derive(Default)]
 pub struct Model {
@@ -45,12 +58,49 @@ pub struct Model {
     pub jetlink_latched: bool,
     pub jetlink: bool,
     pub lane_change: bool,
+    /// laneChangeStarting (JetlinkLaneChangeBoost).
+    pub lane_change_starting: bool,
+    /// laneChangeStarting or laneChangeFinishing (Parallax steering yields).
+    pub lane_changing: bool,
+    /// `meta.desire`: -1 turnLeft, 1 turnRight, 0 any other.
+    pub turn: i8,
+    /// `meta.desire` is none.
+    pub no_desire: bool,
     pub lane_left: bool,
     pub lane_right: bool,
+    /// meta.assistantLaneSignalId / Route (carrot voice_indicator).
+    pub assistant_id: String,
+    pub assistant_route: String,
     pub desire: Vec<f64>,
     pub orientation_x: Vec<f64>,
     pub orientation_y: Vec<f64>,
     pub acceleration_y: Vec<f64>,
+    /// Ego lane lines (laneLines[1] left, [2] right) and the plan, for
+    /// laneless centring.
+    pub lane_x: Vec<f64>,
+    pub left_y: Vec<f64>,
+    pub right_y: Vec<f64>,
+    pub left_prob: f64,
+    pub right_prob: f64,
+    /// laneLines[3], for PocketLaneHold.
+    pub outer_y: Vec<f64>,
+    pub outer_prob: f64,
+    pub path_x: Vec<f64>,
+    pub path_y: Vec<f64>,
+    /// `action.parallax*`, None in mode 0.
+    pub parallax: Option<Parallax>,
+}
+/// carrot-wip `carrot_cruise.py`: Parallax's request for one model frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parallax {
+    /// CarrotCruiseMode it was made for: 1 speed, 2 speed and steering, 3 automatic.
+    pub mode: u8,
+    pub section: u8,
+    pub acceleration: f64,
+    pub curvature: f64,
+    pub stop: bool,
+    /// The camera frame it belongs to, monotonic ns.
+    pub frame_time: u64,
 }
 #[derive(Default)]
 pub struct LongPlan {
@@ -66,6 +116,10 @@ pub struct LongPlan {
     pub cruise_source: bool,
     pub fcw: bool,
     pub cruise_target: f64,
+    /// `trafficState` (0 off, 1 red, 2 green) and `desiredDistance` (m).
+    pub traffic_state: i32,
+    pub signal_blocked: bool,
+    pub desired_distance: f64,
 }
 #[derive(Default)]
 pub struct LateralPlan {
@@ -125,6 +179,7 @@ pub struct Inputs {
     pub output_curvature: f64,
     pub delay: f64,
     pub override_long: bool,
+    pub vehicle_fault: bool,
     pub distracted: bool,
     pub monitoring_disabled: bool,
     pub assistance_valid: bool,
@@ -133,7 +188,14 @@ pub struct Inputs {
     pub torque_checks: bool,
     pub model_checks: bool,
     pub carrot_fresh: bool,
+    pub stop_object_inputs: bool,
+    pub driver_monitoring_alert: u8,
+    pub center_to_front_ratio: f64,
     pub plan_age: f64,
+    /// modelV2, longitudinalPlan and carState are valid and under 150 ms old.
+    pub parallax_inputs: bool,
+    /// Monotonic seconds of this control frame.
+    pub now: f64,
     pub frame: i64,
     pub long_time: u64,
     pub model_time: u64,

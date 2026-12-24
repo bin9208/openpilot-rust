@@ -6,6 +6,7 @@ pub mod context;
 pub mod device;
 pub mod display_clock;
 pub mod impact_prompt;
+pub mod indicator_display;
 pub mod layouts;
 pub mod mici;
 pub mod onroad;
@@ -19,9 +20,10 @@ pub mod render_diagnostics;
 pub mod root_layout;
 pub mod runtime;
 pub mod scheduling;
+pub mod screen_on;
 pub mod services;
 pub mod settings;
-pub mod signal_display;
+pub use openpilot_ui_core::signal_display;
 pub mod signal_status;
 pub mod state;
 pub mod vision_status;
@@ -60,4 +62,4 @@ impl From<Error> for openpilot_startup_ui::Error {
     }
 }
 
-pub mod lead_brake;
+pub use openpilot_ui_core::lead_brake;

@@ -1,10 +1,20 @@
 use super::{trajectory, Input, LongitudinalMpc, MpcSource, PlannerMode, Weights, TIMES};
 use crate::{
+    lead_close_brake,
     lead_response::{self, ResponseInput},
     solver::{Field, Statistic},
     Error,
 };
 use openpilot_control_policy::math::{interp, maximum};
+
+fn reset_warning(status: i32, now: f64, last: &mut f64) -> Option<i32> {
+    if status != 0 && now > *last + 5. {
+        *last = now;
+        Some(status)
+    } else {
+        None
+    }
+}
 
 impl LongitudinalMpc {
     pub fn update(
@@ -15,9 +25,17 @@ impl LongitudinalMpc {
         let speed = self.initial[1];
         let acceleration = self.initial[2];
         self.status = input.radar.lead_one.status || input.radar.lead_two.status;
-        let following = input
+        let mut following = input
             .carrot
             .following_time(input.personality, speed, acceleration)?;
+        let stop_strength = input.carrot.config.stop_go_stop_strength.clamp(0, 10);
+        let close_brake = self.mode == PlannerMode::Acc
+            && input.carrot.config.stop_go_assist >= 1
+            && stop_strength > 0;
+        if !close_brake {
+            self.close_extra = 0.;
+        }
+        following += self.close_extra;
         let (lead0, speed0) = trajectory::lead(&input.radar.lead_one, speed);
         let (lead1, speed1) = trajectory::lead(&input.radar.lead_two, speed);
         let brake = input.carrot.comfort_brake;
@@ -25,11 +43,21 @@ impl LongitudinalMpc {
         self.base_desired_distances = [speed0, speed1].map(|lead_speed| {
             trajectory::scalar_desired_distance(speed, lead_speed, following, brake, stop)
         });
+        let tesla_stop = input
+            .tesla_stop_distance
+            .is_some_and(|d| !input.reset && d.is_finite() && (0. ..255.).contains(&d));
+        if tesla_stop {
+            self.mode = PlannerMode::Acc;
+        }
         let (mode, cruise, stop_x) = if self.mode == PlannerMode::Blended {
             (self.mode, input.cruise, 1000.)
         } else {
             (
-                input.carrot.mode,
+                if tesla_stop {
+                    PlannerMode::Acc
+                } else {
+                    input.carrot.mode
+                },
                 input.carrot.cruise_speed,
                 input.carrot.stop_distance,
             )
@@ -82,8 +110,24 @@ impl LongitudinalMpc {
             previous_accel_constraint: input.previous_accel_constraint,
             jerk_factor: input.carrot.following.jerk_factor,
             change_cost_starting: input.change_cost_starting,
-            change_cost_factor: request.a_change_cost_factor,
+            change_cost_factor: if close_brake {
+                request
+                    .a_change_cost_factor
+                    .min(lead_close_brake::a_change_cost_factor_scaled(
+                        speed,
+                        &input.radar.lead_one,
+                        200.,
+                        stop_strength,
+                    ))
+            } else {
+                request.a_change_cost_factor
+            },
             jerk_cost_factor: request.jerk_cost_factor,
+            obstacle_cost_factor: if close_brake {
+                lead_close_brake::obstacle_cost_factor(self.close_extra)
+            } else {
+                1.0
+            },
         })?;
         let comfort_reliefs = self.gaps(
             &input,
@@ -113,6 +157,20 @@ impl LongitudinalMpc {
             row[7] = stop;
         }
         self.following_time = following;
+        if close_brake {
+            let close_request = if input.carrot.lane_change_active {
+                0.0
+            } else {
+                lead_close_brake::tf_extra_request_scaled(
+                    speed,
+                    &input.radar.lead_one,
+                    self.base_desired_distances[0],
+                    stop_strength,
+                )
+            };
+            self.close_extra =
+                lead_close_brake::ramp_extra(self.close_extra, close_request, self.dt);
+        }
         let mut warning = self.run(clock)?;
         if comfort_reliefs.iter().flatten().any(|v| *v != 0.)
             && self.solution_status == 0
@@ -157,10 +215,13 @@ impl LongitudinalMpc {
                 }
             }
         }
+        if self.solution_status != 0 {
+            return Ok(warning);
+        }
         if mode == PlannerMode::Acc {
             self.predicted_danger_margin = 1000.;
             if input.radar.lead_one.status {
-                let margins: Vec<_> = TIMES
+                let margins = TIMES
                     .iter()
                     .enumerate()
                     .filter(|(_, time)| **time > 0.2 && **time < 3.)
@@ -169,9 +230,8 @@ impl LongitudinalMpc {
                             - self.x[i][0]
                             - self.danger_factor
                                 * trajectory::safe_distance(self.x[i][1], following, brake, stop)
-                    })
-                    .collect();
-                self.predicted_danger_margin = trajectory::numpy_min(&margins);
+                    });
+                self.predicted_danger_margin = trajectory::numpy_min_iter(margins);
             }
         }
         let crashed = TIMES
@@ -217,6 +277,13 @@ impl LongitudinalMpc {
             Statistic::IntegratorTime,
         ]
         .map(|field| self.solver.statistic(field));
+        // Preserve the failed solve's status and warning cooldown across
+        // recovery. Coasting and publication both consume this status.
+        let warning = reset_warning(self.solution_status, clock(), &mut self.last_warning);
+        if self.solution_status != 0 {
+            self.reset_solver()?;
+            return Ok(warning);
+        }
         for (stage, row) in self.x.iter_mut().enumerate() {
             self.solver.get(stage, Field::State, row)?;
         }
@@ -229,15 +296,21 @@ impl LongitudinalMpc {
         for (i, value) in self.previous_acceleration.iter_mut().enumerate() {
             *value = interp(TIMES[i] + self.dt, &TIMES, &self.acceleration)?;
         }
-        let now = clock();
-        let mut warning = None;
-        if self.solution_status != 0 {
-            if now > self.last_warning + 5. {
-                self.last_warning = now;
-                warning = Some(self.solution_status);
-            }
-            self.reset()?;
-        }
-        Ok(warning)
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reset_warning;
+
+    #[test]
+    fn solver_status_and_warning_cooldown_are_independent() {
+        let mut last = 0.;
+        assert_eq!(reset_warning(4, 6., &mut last), Some(4));
+        assert_eq!(reset_warning(1, 6.05, &mut last), None);
+        assert_eq!(reset_warning(0, 10., &mut last), None);
+        assert_eq!(reset_warning(3, 11., &mut last), None);
+        assert_eq!(reset_warning(3, 11.05, &mut last), Some(3));
     }
 }

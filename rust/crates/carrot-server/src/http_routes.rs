@@ -75,6 +75,10 @@ pub(crate) async fn dispatch(
     if path == "/api/heartbeat_status" {
         return Ok(crate::heartbeat::handle(&request, &app.heartbeat));
     }
+    if path == crate::egpu_library::ROUTE {
+        let repository = app.config.repository.clone();
+        return Ok(crate::egpu_library::handle(request, &repository).await);
+    }
     if crate::egpu_model::matches(&path) {
         let files = Arc::clone(&app.egpu_model);
         return Ok(crate::egpu_model::handle(&request, app, files, &path).await);
@@ -90,6 +94,9 @@ pub(crate) async fn dispatch(
     if crate::bluetooth_http::matches(&path) {
         let service = Arc::clone(&app.bluetooth_http);
         return Ok(crate::bluetooth_http::handle(request, service).await);
+    }
+    if crate::obd_diag::matches(&path) {
+        return Ok(crate::obd_diag::handle(request, &app.obd_diag).await);
     }
     if crate::screenrecord::matches(request.uri().path()) {
         let service = Arc::clone(&app.screenrecord);
@@ -128,6 +135,9 @@ pub(crate) async fn dispatch(
         let online = app.ssh_online.clone();
         let timestamp = app.ssh_timestamp;
         return Ok(crate::ssh_keys::handle(request, app, online, timestamp).await);
+    }
+    if crate::navigation::matches(&path) {
+        return Ok(crate::navigation::handle(request, app).await);
     }
     if crate::mapbox_tokens::matches(&path, request.method()) {
         let online = Arc::clone(&app.mapbox_online);

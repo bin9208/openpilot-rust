@@ -65,9 +65,18 @@ pub struct SlowParams {
     pub show_date_time: i32,
     pub show_radar_info: i32,
     pub show_brightness_ratio: f64,
+    /// ScreenOn = 0 (screen_on.rs; the C4 gate is in device.rs).
+    pub screen_off: bool,
     pub show_model_view: i32,
     pub share_data: bool,
     pub show_camera_with_cluster: bool,
+    /// GpsSpeedCalib (carrot-man speed_calib.rs): the toggle, then the
+    /// learned true speed / vEgo and the stored samples (both 0 while off).
+    pub gps_speed_calib: bool,
+    pub gps_speed_ratio: f64,
+    pub gps_speed_samples: f64,
+    /// ObdBleDongle: the C4 side column shows obdData (obd_side.rs).
+    pub obd_ble_dongle: bool,
     pub usbgpu_present: bool,
     pub usbgpu_compiled: bool,
     pub usbgpu_compile_pending: bool,
@@ -80,7 +89,34 @@ pub struct SlowParams {
     pub recovery_badge: Option<Badge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jetlink_badge: Option<Badge>,
+    /// A non-default internal model running (white) or chosen but not loaded
+    /// (red); none for CD210.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_model_badge: Option<Badge>,
+    /// The internal model takes the route map (`noo::internal_model`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal_navigation: bool,
 }
+
+/// The badge for drivingd's InternalDrivingModelStatus (ids such as cheddar
+/// or popv2; the badge shows the id in capitals).
+fn internal_model_badge(bytes: Option<&[u8]>) -> Option<Badge> {
+    let status: serde_json::Value = serde_json::from_slice(bytes?).ok()?;
+    let badge = |text: String, style: &str| Badge {
+        text,
+        style: style.into(),
+    };
+    let selected = status["selected"].as_str().unwrap_or("cd210");
+    let running = status["running"].as_str().unwrap_or("cd210");
+    if running != selected && selected != "cd210" {
+        Some(badge(format!("{} ERROR", selected.to_uppercase()), "error"))
+    } else if running != "cd210" {
+        Some(badge(running.to_uppercase(), "ready"))
+    } else {
+        None
+    }
+}
+
 impl SlowParams {
     pub fn refresh(&mut self, params: &impl Read, models: ModelStatus) -> Result<(), Error> {
         if let Some(bytes) = params.bytes("CarParamsPersistent")? {
@@ -96,9 +132,20 @@ impl SlowParams {
         self.show_date_time = params.integer("ShowDateTime")?;
         self.show_radar_info = params.integer("ShowRadarInfo")?;
         self.show_brightness_ratio = f64::from(params.integer("ShowCustomBrightness")?) / 100.0;
+        self.screen_off = crate::screen_on::param_off(params.bytes("ScreenOn")?.as_deref());
         self.show_model_view = params.integer("ShowModelView")?;
         self.share_data = params.boolean("ShareData")?;
         self.show_camera_with_cluster = params.integer("ShowCameraWithCluster")? == 1;
+        self.gps_speed_calib = params.boolean("GpsSpeedCalib")?;
+        (self.gps_speed_ratio, self.gps_speed_samples) = if self.gps_speed_calib {
+            (
+                params.float("GpsSpeedRatio").unwrap_or(0.0),
+                params.float("GpsSpeedRatioWeight").unwrap_or(0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        self.obd_ble_dongle = params.boolean("ObdBleDongle")?;
         self.usbgpu_present = params.boolean("UsbGpuPresent")?;
         self.usbgpu_compiled = models.compiled;
         self.usbgpu_compile_pending = models.compile_pending;
@@ -108,6 +155,43 @@ impl SlowParams {
         self.usbgpu_loading = params.boolean("UsbGpuLoading")?;
         self.usbgpu_active = params.boolean("UsbGpuActive")?;
         self.usbgpu_startup_failed = params.boolean("UsbGpuStartupFailed")?;
+        let internal = params.bytes("InternalDrivingModelStatus")?;
+        self.internal_model_badge = internal_model_badge(internal.as_deref());
+        self.internal_navigation = openpilot_mapsd::noo::internal_model(internal.as_deref());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod internal_model_badge_tests {
+    use super::internal_model_badge;
+
+    fn badge(json: &str) -> Option<(String, String)> {
+        internal_model_badge(Some(json.as_bytes())).map(|badge| (badge.text, badge.style))
+    }
+
+    #[test]
+    fn shows_cheddar_and_a_failed_choice_but_not_cd210() {
+        assert_eq!(
+            badge(r#"{"selected":"cheddar","running":"cheddar","error":null}"#),
+            Some(("CHEDDAR".into(), "ready".into()))
+        );
+        assert_eq!(
+            badge(r#"{"selected":"cheddar","running":"cd210","error":"load: x"}"#),
+            Some(("CHEDDAR ERROR".into(), "error".into()))
+        );
+        assert_eq!(
+            badge(r#"{"selected":"cd210","running":"cd210","error":null}"#),
+            None
+        );
+        assert_eq!(
+            badge(r#"{"selected":"popv2","running":"popv2","error":null}"#),
+            Some(("POPV2".into(), "ready".into()))
+        );
+        assert_eq!(
+            badge(r#"{"selected":"popv2","running":"cd210","error":"model files: x"}"#),
+            Some(("POPV2 ERROR".into(), "error".into()))
+        );
+        assert_eq!(internal_model_badge(None).map(|badge| badge.text), None);
     }
 }

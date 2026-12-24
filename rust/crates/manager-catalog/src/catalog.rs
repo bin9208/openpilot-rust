@@ -8,6 +8,8 @@ pub struct ImportConfig {
     pub carrot_web_external: bool,
     pub darwin: bool,
     pub bodyteleop_available: bool,
+    /// AGNOS 20.8 runs the modem daemon itself; a second PPP owner conflicts.
+    pub os_modem: bool,
 }
 impl ImportConfig {
     /// Capture once, as the original module does at import. Bodyteleop module
@@ -22,6 +24,7 @@ impl ImportConfig {
                 .is_some_and(|value| value == "1"),
             darwin: cfg!(target_os = "macos"),
             bodyteleop_available,
+            os_modem: std::path::Path::new("/usr/lib/systemd/system/modem.service").is_file(),
         }
     }
 }
@@ -87,6 +90,7 @@ impl Descriptor {
 fn availability(name: &str) -> RustAvailability {
     let (package, binary) = match name {
         "xiaoge_data" => ("openpilot-xiaoge", "openpilot-xiaoge"),
+        "obdd" => ("openpilot-obdd", "openpilot-obdd"),
         "carrot_cluster" => ("openpilot-cluster", "openpilot-cluster-autorun"),
         "_pandad" => ("openpilot-pandad", "openpilot-pandad"),
         "beep" => ("openpilot-beepd", "openpilot-beepd"),
@@ -125,6 +129,7 @@ fn availability(name: &str) -> RustAvailability {
         "micd" => ("openpilot-micd", "openpilot-micd"),
         "modeld" => ("openpilot-driving-modeld", "openpilot-driving-modeld"),
         "modem" => ("openpilot-modem", "openpilot-modem"),
+        "mapsd" => ("openpilot-mapsd", "openpilot-mapsd"),
         "navd" => ("openpilot-navd", "openpilot-navd"),
         "pandad" => ("openpilot-pandad", "openpilot-pandad-supervisor"),
         "paramsd" => ("openpilot-paramsd", "openpilot-paramsd"),
@@ -135,6 +140,7 @@ fn availability(name: &str) -> RustAvailability {
         "radarcan" => ("openpilot-radarcan", "openpilot-radarcan"),
         "radard" => ("openpilot-radard", "openpilot-radard"),
         "selfdrived" => ("openpilot-selfdrived", "openpilot-selfdrived"),
+        "signalcolord" => ("openpilot-signal-observer", "openpilot-signalcolord"),
         "sensord" => ("openpilot-sensord", "openpilot-sensord"),
         "soundd" => ("openpilot-soundd", "openpilot-soundd"),
         "statsd" => ("openpilot-statsd", "statsd-rs"),
@@ -284,6 +290,15 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             false,
         ),
         Descriptor::new(
+            "signalcolord",
+            Python {
+                module: "openpilot.selfdrive.modeld.signal_color_shadow",
+            },
+            SignalObserver,
+            true,
+            false,
+        ),
+        Descriptor::new(
             "dmonitoringmodeld",
             Python {
                 module: "openpilot.selfdrive.modeld.dmonitoringmodeld",
@@ -428,6 +443,16 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             true,
             false,
         ),
+        // carrot's route-map renderer for N16 (NOO); idle without demand.
+        Descriptor::new(
+            "mapsd",
+            Python {
+                module: "openpilot.selfdrive.navigation.mapsd",
+            },
+            Onroad,
+            true,
+            false,
+        ),
         Descriptor::new(
             "pandad",
             Python {
@@ -534,7 +559,7 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             },
             Always,
             config.tici,
-            false,
+            true,
         ),
         Descriptor::new(
             "modem",
@@ -542,7 +567,7 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
                 module: "openpilot.system.hardware.tici.modem",
             },
             Always,
-            config.tici,
+            config.tici && !config.os_modem,
             false,
         ),
         Descriptor::new(
@@ -690,6 +715,17 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             true,
             false,
         ),
+        // BLE ELM327 OBD dongle -> obdData (display/logging only), from
+        // joongyu01/carrot-wip-dev process_config.py.
+        Descriptor::new(
+            "obdd",
+            Python {
+                module: "openpilot.selfdrive.carrot.obd.obdd",
+            },
+            ObdBle,
+            config.tici,
+            false,
+        ),
         Descriptor::new(
             "beep",
             Python {
@@ -715,6 +751,7 @@ mod tests {
             carrot_web_external: false,
             darwin: false,
             bodyteleop_available: false,
+            os_modem: false,
         })
         .into_iter()
         .find(|descriptor| descriptor.name == "carrot_man")
@@ -734,5 +771,210 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn signal_observer_is_registered_and_runs_only_onroad_with_a_selected_mode() {
+        use crate::{Error, GpsPaths, Parameters, Predicate, State};
+        struct Mode(Result<i32, ()>);
+        impl Parameters for Mode {
+            fn get_bool(&mut self, _key: &str) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn get_int(&mut self, key: &str) -> Result<i32, Error> {
+                assert_eq!(key, "SignalAssistMode");
+                self.0.map_err(|()| {
+                    Error::Parameter(openpilot_params::Error::Io(std::io::Error::other(
+                        "unreadable",
+                    )))
+                })
+            }
+            fn get_bool_default(&mut self, _key: &str) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn put_bool(&mut self, _key: &str, _value: bool) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct NoPaths;
+        impl GpsPaths for NoPaths {
+            fn exists(&mut self, _path: &str) -> bool {
+                false
+            }
+        }
+        let descriptor = catalog(ImportConfig {
+            pc: false,
+            tici: true,
+            webcam: false,
+            carrot_web_external: false,
+            darwin: false,
+            bodyteleop_available: false,
+            os_modem: false,
+        })
+        .into_iter()
+        .find(|descriptor| descriptor.name == "signalcolord")
+        .expect("registered signal observer");
+        assert!(descriptor.enabled && !descriptor.restart_if_crash);
+        assert_eq!(descriptor.predicate, Predicate::SignalObserver);
+        assert!(matches!(
+            descriptor.rust,
+            RustAvailability::Candidate {
+                package: "openpilot-signal-observer",
+                binary: "openpilot-signalcolord",
+                ..
+            }
+        ));
+        let run = |started, mode| {
+            descriptor
+                .predicate
+                .evaluate(
+                    State {
+                        started,
+                        not_car: false,
+                    },
+                    &mut Mode(mode),
+                    &mut NoPaths,
+                )
+                .unwrap()
+        };
+        assert!(run(true, Ok(1)) && run(true, Ok(2)));
+        assert!(!run(true, Ok(0)) && !run(true, Ok(3)) && !run(true, Err(())));
+        assert!(!run(false, Ok(1)));
+    }
+
+    #[test]
+    fn obdd_runs_only_onroad_with_its_param_on_and_only_on_a_device() {
+        use crate::{Error, GpsPaths, Parameters, Predicate, State};
+        struct Dongle(bool);
+        impl Parameters for Dongle {
+            fn get_bool(&mut self, key: &str) -> Result<bool, Error> {
+                assert_eq!(key, "ObdBleDongle");
+                Ok(self.0)
+            }
+            fn get_int(&mut self, _key: &str) -> Result<i32, Error> {
+                Ok(0)
+            }
+            fn get_bool_default(&mut self, _key: &str) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn put_bool(&mut self, _key: &str, _value: bool) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct NoPaths;
+        impl GpsPaths for NoPaths {
+            fn exists(&mut self, _path: &str) -> bool {
+                false
+            }
+        }
+        let entry = |tici: bool| {
+            catalog(ImportConfig {
+                pc: !tici,
+                tici,
+                webcam: false,
+                carrot_web_external: false,
+                darwin: false,
+                bodyteleop_available: false,
+                os_modem: false,
+            })
+            .into_iter()
+            .find(|descriptor| descriptor.name == "obdd")
+            .expect("registered obdd")
+        };
+        let descriptor = entry(true);
+        assert!(descriptor.enabled && !descriptor.restart_if_crash && !entry(false).enabled);
+        assert_eq!(descriptor.predicate, Predicate::ObdBle);
+        assert!(matches!(
+            descriptor.rust,
+            RustAvailability::Candidate {
+                package: "openpilot-obdd",
+                binary: "openpilot-obdd",
+                ..
+            }
+        ));
+        let run = |started, on| {
+            let state = State {
+                started,
+                not_car: false,
+            };
+            descriptor
+                .predicate
+                .evaluate(state, &mut Dongle(on), &mut NoPaths)
+                .unwrap()
+        };
+        assert!(run(true, true));
+        assert!(!run(true, false) && !run(false, true) && !run(false, false));
+        assert_eq!(
+            openpilot_params::metadata("ObdBleDongle").and_then(|key| key.default),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn updated_is_not_started_while_updates_are_disabled() {
+        use crate::{Error, GpsPaths, Parameters, Predicate, State};
+        struct Keys {
+            software_menu: bool,
+            disable_updates: bool,
+        }
+        impl Parameters for Keys {
+            fn get_bool(&mut self, key: &str) -> Result<bool, Error> {
+                match key {
+                    "SoftwareMenu" => Ok(self.software_menu),
+                    "DisableUpdates" => Ok(self.disable_updates),
+                    other => panic!("unexpected key {other}"),
+                }
+            }
+            fn get_int(&mut self, _key: &str) -> Result<i32, Error> {
+                Ok(0)
+            }
+            fn get_bool_default(&mut self, _key: &str) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn put_bool(&mut self, _key: &str, _value: bool) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct NoPaths;
+        impl GpsPaths for NoPaths {
+            fn exists(&mut self, _path: &str) -> bool {
+                false
+            }
+        }
+        let descriptor = catalog(ImportConfig {
+            pc: false,
+            tici: true,
+            webcam: false,
+            carrot_web_external: false,
+            darwin: false,
+            bodyteleop_available: false,
+            os_modem: false,
+        })
+        .into_iter()
+        .find(|descriptor| descriptor.name == "updated")
+        .expect("registered updated");
+        assert_eq!(descriptor.predicate, Predicate::Updated);
+        let run = |started, software_menu, disable_updates| {
+            descriptor
+                .predicate
+                .evaluate(
+                    State {
+                        started,
+                        not_car: false,
+                    },
+                    &mut Keys {
+                        software_menu,
+                        disable_updates,
+                    },
+                    &mut NoPaths,
+                )
+                .unwrap()
+        };
+        // Onroad too (#346), as long as the menu is on and updates are allowed.
+        assert!(run(true, true, false) && run(false, true, false));
+        // Disabled updates: updated would exit at once and restart every manager
+        // loop, which surfaced as processNotRunning while driving.
+        assert!(!run(true, true, true) && !run(false, true, true));
+        assert!(!run(true, false, false) && !run(false, false, true));
     }
 }

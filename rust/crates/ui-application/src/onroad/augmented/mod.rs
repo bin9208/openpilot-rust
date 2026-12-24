@@ -99,6 +99,7 @@ pub struct Road {
     plot_next: f64,
     publisher: openpilot_messaging::runtime::PubMaster,
     border_params: crate::cache::TimedCache<border::Parameters>,
+    nav_map: onroad::nav_map::NavMap,
     diagnostics: Option<crate::render_diagnostics::RenderDiagnostics>,
 }
 impl Road {
@@ -192,6 +193,7 @@ impl Road {
             publisher: openpilot_messaging::runtime::PubMaster::for_runtime(&["uiDebug"])
                 .map_err(|error| Error::Io(std::io::Error::other(error)))?,
             border_params: crate::cache::TimedCache::new(border::Parameters::default()),
+            nav_map: onroad::nav_map::NavMap::new(),
             diagnostics: if big {
                 Some(crate::render_diagnostics::RenderDiagnostics::new("ui")?)
             } else {
@@ -287,6 +289,14 @@ impl Widget for Road {
         _: &mut dyn Draw,
     ) -> Result<(), Error> {
         if !self.context.big {
+            // With the OBD dongle connected the first tap names the side
+            // numbers for 5 s and stays on this screen; a tap while they
+            // show, or without the dongle, goes home as before.
+            if let Hud::Compact(hud) = &mut self.hud {
+                if hud.tap_shows_side_labels()? {
+                    return Ok(());
+                }
+            }
             self.state.release(frame.now);
         }
         Ok(())
@@ -394,6 +404,10 @@ impl Widget for Road {
             })?;
         }
         if big {
+            // Under the HUD, so speeds, signs and alerts stay on top of it.
+            if !self.suppress_camera {
+                self.nav_map.draw(&self.context, content, now, draw)?;
+            }
             measure(3, &mut || {
                 Self::render_child(self.hud.widget(), content, frame, draw)
             })?;
@@ -478,6 +492,11 @@ impl Widget for Road {
             if big {
                 self.border(draw, rect)?;
             } else {
+                // The OBD side column: outside the scissor, under the traffic
+                // light and the confidence ball.
+                if let Hud::Compact(hud) = &mut self.hud {
+                    hud.draw_obd_side(rect, draw)?;
+                }
                 if let Some(traffic) = &mut self.traffic {
                     Self::render_child(traffic, rect, frame, draw)?;
                     if !traffic.visible() {

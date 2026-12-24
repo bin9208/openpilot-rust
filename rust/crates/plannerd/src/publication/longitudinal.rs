@@ -12,7 +12,6 @@ use num_traits::ToPrimitive;
 use openpilot_cereal::log_capnp::{
     event,
     longitudinal_plan::{FastLeadReason, LongitudinalPlanSource, PlanningTrigger},
-    onroad_event::EventName,
 };
 
 #[derive(Clone, Copy)]
@@ -77,10 +76,12 @@ pub fn longitudinal(
     plan.set_allow_throttle(true);
     plan.set_signal_detection_suspended(carrot.signal_detection_suspended);
     plan.set_signal_observation_color(carrot.signal_observation_color);
+    // carrot-wip: 2 also while ModelVSignalDecel lowers the target.
+    let course = owner.model_course_active;
     plan.set_signal_assist_action(crate::signal::longitudinal::action(
         carrot.start_decision.as_ref().is_some_and(|d| d.hold),
-        carrot.prepare_decision.as_ref().is_some_and(|d| d.active),
-        carrot.prepare_control_active,
+        carrot.prepare_decision.as_ref().is_some_and(|d| d.active) || course,
+        carrot.prepare_control_active || course,
         carrot.signal_green_active,
     ));
     plan.set_x_state(match carrot.x_state {
@@ -109,13 +110,7 @@ pub fn longitudinal(
         u32::try_from(carrot.events.len()).map_err(|_| Error::Contract("planning event count"))?,
     );
     for (index, name) in carrot.events.iter().enumerate() {
-        if !matches!(
-            name,
-            EventName::AudioRefuse
-                | EventName::TrafficStopping
-                | EventName::TrafficSignGreen
-                | EventName::TrafficSignChanged
-        ) {
+        if !CarrotPlanner::publishable_event(*name) {
             return Err(Error::Contract("unrecognized Carrot planner event"));
         }
         let mut event = events
@@ -154,4 +149,28 @@ fn reason(reason: FastReason) -> FastLeadReason {
         FastReason::LiveTracksInvalid => FastLeadReason::LiveTracksInvalid,
         FastReason::SelectionStale => FastLeadReason::SelectionStale,
     }
+}
+
+/// `nooStop`: the NOO stop-line decision and its input, every cycle it runs.
+pub fn noo_stop(owner: &LongitudinalPlanner, now_ns: u64) -> Result<Option<Vec<u8>>, Error> {
+    let Some((car, decision)) = owner.noo.as_ref() else {
+        return Ok(None);
+    };
+    let mut message = Builder::new_default();
+    let mut event = message.init_root::<event::Builder<'_>>();
+    event.set_valid(true);
+    event.set_log_mono_time(now_ns);
+    let mut m = event.init_noo_stop();
+    m.set_enabled(true);
+    m.set_active(decision.active);
+    m.set_hold(decision.hold);
+    m.set_warn(decision.warn);
+    m.set_fault(decision.fault);
+    m.set_distance(decision.distance as f32);
+    m.set_required_decel(decision.required_decel as f32);
+    m.set_reason(decision.reason.as_str());
+    m.set_light(car.light);
+    m.set_stop_line_distance(car.stop_line_distance as f32);
+    m.set_v_ego(car.v_ego as f32);
+    Ok(Some(serialize::write_message_to_words(&message)))
 }

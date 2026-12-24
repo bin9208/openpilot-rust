@@ -1,8 +1,16 @@
 pub mod bus;
 pub mod camera;
+pub mod camera_gap;
 pub mod clock;
 pub mod diagnostics;
+pub mod indicator;
+pub mod internal_model;
 pub mod jetlink;
+pub mod kr47;
+pub mod navigation;
+pub mod noo;
+pub mod noo_aux;
+pub mod parallax;
 pub mod parameters;
 pub mod publication;
 pub mod recovery;

@@ -20,6 +20,13 @@ mod update;
 pub struct Vehicle {
     pub longitudinal_control: bool,
     pub volkswagen_meb: bool,
+    /// carrot `create_tesla_traffic_stop`: Tesla, openpilot longitudinal,
+    /// not dashcam-only, CAN_TRAFFIC_STOP.
+    pub tesla_traffic_stop: bool,
+    /// carrot-wip `CourseSession.for_vehicle`: openpilot longitudinal, not
+    /// passive, not notCar (`ModelVSignalDecel`).
+    #[serde(default)]
+    pub model_course: bool,
 }
 
 pub struct Input<'a> {
@@ -32,6 +39,56 @@ pub struct Input<'a> {
     pub curvature: f64,
     pub coasting_checks: bool,
     pub navigation_seen: bool,
+    /// carState fields and `teslaTrafficControl` for the stop-line constraint.
+    pub tesla: crate::tesla_traffic_stop::Car,
+    /// The same stop-line sample from the NOO model (`nooAux`, drivingd
+    /// `noo_aux.rs`) with this carState, when drivingd publishes one.
+    pub noo: Option<crate::tesla_traffic_stop::Car>,
+    /// `carControl.longActive` and all checks of carState, carControl,
+    /// selfdriveState, controlsState and modelV2.
+    pub long_active_checks: bool,
+    /// carState `logMonoTime`-domain now (boot time ns).
+    pub boot_ns: u64,
+}
+
+// Camera and live radar wakeups may share one radarState selection.
+#[derive(Default)]
+struct TrackHistory {
+    stamp: u64,
+    ids: [Option<i32>; 2],
+}
+
+impl TrackHistory {
+    fn observe(&mut self, frames: &mut [u64; 2], radar: &Radar, stamp: u64, valid: bool) -> bool {
+        let ids = [&radar.lead_one, &radar.lead_two].map(|lead| {
+            let id = lead.radar_track_id;
+            (lead.status && lead.radar && id >= 0).then_some(id)
+        });
+        if !valid
+            || stamp == 0
+            || stamp < self.stamp
+            || (stamp == self.stamp && ids != self.ids)
+            || (ids[0].is_some() && ids[0] == ids[1])
+        {
+            self.ids = [None; 2];
+            *frames = [0; 2];
+            return false;
+        }
+        if stamp == self.stamp {
+            return true;
+        }
+        let continuous = crate::fast_radar::selection_fresh(self.stamp, stamp);
+        for i in 0..2 {
+            frames[i] = match ids[i] {
+                None => 0,
+                Some(_) if continuous && ids[i] == self.ids[i] => frames[i].saturating_add(1),
+                Some(_) => 1,
+            };
+        }
+        self.stamp = stamp;
+        self.ids = ids;
+        true
+    }
 }
 
 pub struct LongitudinalPlanner {
@@ -49,7 +106,7 @@ pub struct LongitudinalPlanner {
     pub lead_preview: f64,
     pub preview_action_time: f64,
     pub preview_acceleration: f64,
-    track_ids: [i32; 2],
+    track_history: TrackHistory,
     pub track_frames: [u64; 2],
     pub speed_trajectory: [f64; 17],
     pub accel_trajectory: [f64; 17],
@@ -62,7 +119,22 @@ pub struct LongitudinalPlanner {
     pub coasting_percent: i32,
     coasting_param_time: f64,
     pub coasting_target: f64,
+    since_standstill: f64,
     signal_constraints: crate::signal::longitudinal::Constraints,
+    pub(crate) model_course: Option<crate::signal::course::Session>,
+    /// `ModelVSignalDecel` lowered the target this cycle.
+    pub model_course_active: bool,
+    tesla_stop: Option<crate::tesla_traffic_stop::TeslaTrafficStop>,
+    /// The stop-line decision the MPC and the stop hold follow: Tesla CAN, or
+    /// the NOO model on other cars with NooSignalStop 1.
+    pub stop_line_decision: Option<crate::tesla_traffic_stop::Decision>,
+    noo_stop: crate::noo_signal_stop::NooSignalStop,
+    /// The NOO sample and decision of this cycle (`nooStop`), `None` when off.
+    pub noo: Option<(
+        crate::tesla_traffic_stop::Car,
+        crate::tesla_traffic_stop::Decision,
+    )>,
+    tesla_blended: bool,
 }
 
 impl LongitudinalPlanner {
@@ -73,7 +145,15 @@ impl LongitudinalPlanner {
         acceleration: f64,
         dt: f64,
     ) -> Result<Self, Error> {
+        let tesla_stop = vehicle
+            .tesla_traffic_stop
+            .then(crate::tesla_traffic_stop::TeslaTrafficStop::default);
         Ok(Self {
+            tesla_stop,
+            stop_line_decision: None,
+            noo_stop: Default::default(),
+            noo: None,
+            tesla_blended: false,
             vehicle,
             mpc: LongitudinalMpc::load(directory, crate::types::PlannerMode::Acc, dt)?,
             fcw: false,
@@ -88,7 +168,7 @@ impl LongitudinalPlanner {
             lead_preview: 0.,
             preview_action_time: 0.,
             preview_acceleration: 0.,
-            track_ids: [-1; 2],
+            track_history: TrackHistory::default(),
             track_frames: [0; 2],
             speed_trajectory: [0.; 17],
             accel_trajectory: [0.; 17],
@@ -101,13 +181,21 @@ impl LongitudinalPlanner {
             coasting_percent: 0,
             coasting_param_time: 1.,
             coasting_target: 0.,
+            // No standstill seen yet: StopGo departure assist needs a real stop first.
+            since_standstill: f64::INFINITY,
             signal_constraints: crate::signal::longitudinal::Constraints::default(),
+            model_course: crate::signal::course::Session::for_vehicle(vehicle.model_course),
+            model_course_active: false,
         })
     }
 
     /// Owner hook after MPC target selection and coasting. The runtime supplies
     /// current validated observer decisions and monotonic time on every update.
-    pub fn apply_signal_constraints(&mut self, input: &crate::signal::longitudinal::Input) {
+    pub fn apply_signal_constraints(
+        &mut self,
+        input: &crate::signal::longitudinal::Input,
+        course: impl FnOnce(f64, crate::signal::longitudinal::CourseStep) -> f64,
+    ) {
         let mut output = crate::signal::longitudinal::Output {
             should_stop: self.should_stop,
             speed: self.target_speed,
@@ -116,13 +204,23 @@ impl LongitudinalPlanner {
             a_desired: self.desired_acceleration,
             coasting: self.coasting_target,
         };
-        self.signal_constraints.apply(input, &mut output);
+        self.model_course_active = self
+            .signal_constraints
+            .apply_with(input, &mut output, course);
         self.should_stop = output.should_stop;
         self.target_speed = output.speed;
         self.target_acceleration = output.accel;
         self.target_jerk = output.jerk;
         self.desired_acceleration = output.a_desired;
         self.coasting_target = output.coasting;
+    }
+
+    /// `signalModelCourse` log events since the last call.
+    pub fn take_course_events(&mut self) -> Vec<serde_json::Value> {
+        self.model_course
+            .as_mut()
+            .map(crate::signal::course::Session::take_events)
+            .unwrap_or_default()
     }
 
     pub fn signal_constraint_snapshot(&self) -> serde_json::Value {
@@ -149,26 +247,75 @@ impl LongitudinalPlanner {
         Ok(result)
     }
 
-    fn update_tracks(&mut self, radar: &Radar) {
-        for (index, lead) in [&radar.lead_one, &radar.lead_two].into_iter().enumerate() {
-            let id = if lead.status && lead.radar && lead.radar_track_id >= 0 {
-                lead.radar_track_id
-            } else {
-                -1
-            };
-            if id >= 0 && id == self.track_ids[index] {
-                self.track_frames[index] += 1;
-            } else if id >= 0 {
-                self.track_ids[index] = id;
-                self.track_frames[index] = 1;
-            } else {
-                self.track_ids[index] = -1;
-                self.track_frames[index] = 0;
-            }
-        }
+    pub(crate) fn observe_tracks(&mut self, radar: &Radar, stamp: u64, valid: bool) -> bool {
+        self.track_history
+            .observe(&mut self.track_frames, radar, stamp, valid)
     }
 
     fn set_speed_filter(&mut self, value: f64) {
         self.desired_speed = FirstOrderFilter::new(value, 2., self.dt, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lead::Lead;
+
+    fn selection(first: i32, second: i32) -> Radar {
+        let lead = |id| Lead {
+            status: true,
+            radar: true,
+            radar_track_id: id,
+            ..Lead::default()
+        };
+        Radar {
+            lead_one: lead(first),
+            lead_two: lead(second),
+            ..Radar::default()
+        }
+    }
+
+    #[test]
+    fn three_radar_selections_are_required_even_with_faster_planner_ticks() {
+        let mut history = TrackHistory::default();
+        let mut frames = [0; 2];
+        let radar = selection(0, 7);
+        for i in 1..=3 {
+            for _ in 0..3 {
+                assert!(history.observe(&mut frames, &radar, i * 50_000_000, true));
+                assert_eq!(frames, [i; 2]);
+            }
+        }
+        let next = selection(8, 7);
+        assert!(history.observe(&mut frames, &next, 200_000_000, true));
+        assert_eq!(frames, [1, 4]);
+        assert!(history.observe(&mut frames, &next, 350_000_000, true));
+        assert_eq!(frames, [2, 5]);
+        assert!(history.observe(&mut frames, &next, 500_000_001, true));
+        assert_eq!(frames, [1, 1]);
+    }
+
+    #[test]
+    fn inconsistent_or_invalid_observations_break_confirmation() {
+        let radar = selection(3, 7);
+        for (stamp, current, valid) in [
+            (0, radar, true),
+            (90, radar, true),
+            (100, selection(7, 3), true),
+            (110, selection(7, 7), true),
+            (u64::MAX, radar, false),
+        ] {
+            let mut history = TrackHistory::default();
+            let mut frames = [0; 2];
+            assert!(history.observe(&mut frames, &radar, 50, true));
+            assert!(history.observe(&mut frames, &radar, 100, true));
+            assert!(!history.observe(&mut frames, &current, stamp, valid));
+            assert_eq!(frames, [0, 0]);
+            let mut recovered = radar;
+            recovered.lead_two.radar = false;
+            assert!(history.observe(&mut frames, &recovered, 150, true));
+            assert_eq!(frames, [1, 0]);
+        }
     }
 }

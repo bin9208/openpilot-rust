@@ -1,6 +1,8 @@
+import { localVoice } from './local_voice.js';
 "use strict";
 
 import { handleWebAutoUpdateStatus, openWebSettingsDialog } from "./web_settings/controller.js";
+import { openAssistantDialog } from "./assistant.js";
 import {
   bindToolsDeviceInfoCopy,
   buildToolsDeviceInfoDialog,
@@ -1131,6 +1133,7 @@ function initToolsPage() {
   bindOnce("btnToolsWebSettings", () => {
     if (typeof openWebSettingsDialog === "function") openWebSettingsDialog();
   });
+  bindOnce("btnToolsAssistant", openAssistantDialog);
 
   bindOnce("btnDeviceInfo", async () => {
     let values = toolsMetaLastValues || {};
@@ -1270,7 +1273,7 @@ function initToolsPage() {
     const title = getUIText("git_reset_repo_title", "Reset Repository");
     const msg = getUIText(
       "git_reset_repo_confirm",
-      "Warning: This will remove origin and re-add 'ajouatom/openpilot'.\nAll local changes will be lost. Proceed?"
+      "Choose a branch from the currently configured origin to reset to.\nAll local changes will be lost. Proceed?"
     );
     
     if (!await appConfirm(msg, { title, danger: true })) return;
@@ -1581,6 +1584,7 @@ const CarrotToolsRuntime = Object.freeze({
 });
 
 Object.assign(globalThis, {
+  CarrotLocalVoice: localVoice,
   CarrotToolsRuntime,
   initToolsPage,
   refreshGitPullStatus,

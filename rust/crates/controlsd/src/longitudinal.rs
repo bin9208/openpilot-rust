@@ -1,4 +1,9 @@
-use crate::{config::Config, inputs::Inputs, parameters::Parameters, Error};
+use crate::{
+    config::Config,
+    inputs::{Inputs, Parallax},
+    parameters::Parameters,
+    Error,
+};
 use openpilot_control_policy::{
     math::{clip, minimum},
     pid::{Gains, Pid, Step},
@@ -16,22 +21,68 @@ pub struct Longitudinal {
     pub pid: Pid,
     pub last: f64,
     pub correction: f64,
+    pub parallax_trim: f64,
     pub stopping_accel: f64,
     pub reads: u8,
 }
+/// carrot `is_ray_pedal_control`: the Ray EV Comma Pedal keeps adjustable
+/// speed PID gains instead of Hyundai's fixed longitudinal tuning.
+pub fn ray_pedal_control(config: &Config) -> bool {
+    const REQUIRED: u32 = (1 << 31) | (1 << 29); // CC_ONLY_CAR | PEDAL_INTERCEPTOR
+    config.brand == "hyundai"
+        && config.openpilot_long
+        && config.fingerprint == "KIA_RAY_EV"
+        && config.flags & REQUIRED == REQUIRED
+}
+
+fn apply_tuning(gains: &mut Gains, kp: f64, ki: f64, kf: f64) {
+    // strtof accepts NaN and infinity. Keep the previous tuning as a set.
+    if [kp, ki, kf].into_iter().all(f64::is_finite) {
+        gains.p.y.clear();
+        gains.p.y.push(kp);
+        gains.i.y.clear();
+        gains.i.y.push(ki);
+        gains.f = kf;
+    }
+}
+
 impl Longitudinal {
+    fn refresh_tuning(
+        &mut self,
+        config: &Config,
+        params: &mut impl Parameters,
+    ) -> Result<(), Error> {
+        if config.brand == "hyundai" && !ray_pedal_control(config) {
+            return Ok(());
+        }
+        if config.long_gains.p.x.len() == 1 && config.long_gains.i.x.len() == 1 {
+            let kp = params.float("LongTuningKpV")? * 0.01;
+            let ki = params.float("LongTuningKiV")? * 0.001;
+            let kf = params.float("LongTuningKf")? * 0.01;
+            apply_tuning(&mut self.pid.gains, kp, ki, kf);
+        }
+        Ok(())
+    }
+
     pub fn new(config: &Config, params: &mut impl Parameters) -> Result<Self, Error> {
+        let ray = ray_pedal_control(config);
+        let gains = if config.brand == "hyundai" && !ray {
+            Gains::constants(1., 0., 1.)
+        } else {
+            config.long_gains.clone()
+        };
         let mut out = Self {
             state: State::Off,
-            pid: Pid::new(config.long_gains.clone(), [-1e308, 1e308]),
+            pid: Pid::new(gains, [-1e308, 1e308]),
             last: 0.,
             correction: 0.,
+            parallax_trim: 0.,
             stopping_accel: 0.,
             reads: 0,
         };
         out.refresh_stop(params)?;
-        if config.brand == "hyundai" {
-            out.pid.gains = Gains::constants(1., 0., 1.);
+        if ray {
+            out.refresh_tuning(config, params)?;
         }
         Ok(out)
     }
@@ -45,9 +96,8 @@ impl Longitudinal {
         self.pid.reset();
         self.correction = 0.;
     }
-    fn transition(&mut self, config: &Config, active: bool, input: &Inputs) {
+    fn transition(&mut self, config: &Config, active: bool, input: &Inputs, stop: bool) {
         let cs = &input.car;
-        let stop = input.longitudinal.stop;
         let starting = !stop && !cs.cruise_standstill && !cs.brake;
         self.state = if !active {
             State::Off
@@ -85,6 +135,7 @@ impl Longitudinal {
         params: &mut impl Parameters,
         active: bool,
         input: &Inputs,
+        parallax: Option<Parallax>,
         limits: [f64; 2],
     ) -> Result<[f64; 3], Error> {
         self.reads += 1;
@@ -92,18 +143,13 @@ impl Longitudinal {
             self.reads = 0;
             self.refresh_stop(params)?;
         } else if self.reads == 10 {
-            if config.brand == "hyundai" {
-                self.pid.gains = Gains::constants(1., 0., 1.);
-            } else if config.long_gains.p.x.len() == 1 && config.long_gains.i.x.len() == 1 {
-                self.pid.gains.p.y = vec![params.float("LongTuningKpV")? * 0.01];
-                self.pid.gains.i.y = vec![params.float("LongTuningKiV")? * 0.001];
-                self.pid.gains.f = params.float("LongTuningKf")? * 0.01;
-            }
+            self.refresh_tuning(config, params)?;
         }
         self.pid.low = limits[0];
         self.pid.high = limits[1];
-        self.transition(config, active, input);
         let plan = &input.longitudinal;
+        let (acceleration, speed, stop) = crate::parallax::targets(parallax, input);
+        self.transition(config, active, input, stop);
         let output = match self.state {
             State::Off => {
                 self.reset();
@@ -126,16 +172,20 @@ impl Longitudinal {
                 config.start_accel
             }
             State::Pid => {
-                let relief = eligible_relief(config, input, limits[1]);
+                let relief = if parallax.is_none_or(|r| r.decel_only()) {
+                    eligible_relief(config.openpilot_long, input, limits[1])
+                } else {
+                    0.
+                };
                 if relief == 0. {
                     self.correction = 0.;
                 }
                 let error = if config.brand == "toyota" {
-                    plan.acceleration - input.car.accel
+                    acceleration - input.car.accel
                 } else {
-                    plan.speed - input.car.speed
+                    speed - input.car.speed
                 };
-                let mut step = Step::new(error, input.car.speed, plan.acceleration);
+                let mut step = Step::new(error, input.car.speed, acceleration);
                 let previous = self.pid.i;
                 let mut output = self.pid.update(step)?;
                 if relief > 0. && output < 0. {
@@ -151,18 +201,50 @@ impl Longitudinal {
                 output
             }
         };
-        self.last = clip(output, limits[0], limits[1]);
-        Ok([self.last, plan.acceleration, plan.jerk])
+        self.parallax_trim =
+            if active && self.state == State::Pid && !stop && (0. ..=0.2).contains(&input.plan_age)
+            {
+                crate::parallax::brake_trim(parallax, self.parallax_trim, output)
+            } else {
+                0.
+            };
+        let accel = limit_accel(output - self.parallax_trim, limits, &mut self.last);
+        Ok([accel, acceleration, plan.jerk])
     }
 }
-fn eligible_relief(config: &Config, input: &Inputs, upper: f64) -> f64 {
+/// joongyu01/carrot-wip-dev controlsd.py: the Hyundai camera SCC drops our
+/// accel under a held paddle (ACCMode 0) while the car brakes on regen
+/// (carState.paddlePause). The controller runs as off then, like a gas
+/// override: longControlState off also resets the planner, so on release
+/// the plan restarts from the real speed instead of a stale target (IONIQ 9
+/// 11-16: vTarget 2 m/s above vEgo, a +1.53 m/s2 surge).
+pub fn active(long_active: bool, car: &crate::inputs::CarState) -> bool {
+    long_active && !car.paddle_pause
+}
+
+fn limit_accel(output: f64, limits: [f64; 2], last: &mut f64) -> f64 {
+    let accel = clip(output, limits[0], limits[1]);
+    // Keep the offending value for sanitize::apply, but seed Stopping
+    // with the zero that the sanitizer actually sends on a bad frame.
+    let valid = (accel as f32).is_finite();
+    *last = if valid { accel } else { 0. };
+    accel
+}
+
+fn eligible_relief(openpilot_long: bool, input: &Inputs, upper: f64) -> f64 {
     let p = &input.longitudinal;
     let cs = &input.car;
     let radar = &input.radar;
     if p.coast_target > 0.
         && p.coast_percent > 0
-        && config.openpilot_long
+        && openpilot_long
+        && input.stop_object_inputs
+        && input.model_checks
+        && cs.can_valid
+        && !cs.can_timeout
+        && !input.vehicle_fault
         && (0. ..=0.2).contains(&input.plan_age)
+        && !p.has_lead
         && p.cruise_source
         && !p.fcw
         && !p.stop
@@ -200,4 +282,126 @@ pub fn relief(speed: f64, target: f64, percent: f64) -> f64 {
         x * x * (3. - 2. * x)
     }
     smooth(progress / 0.1) * (1. - smooth((progress - 0.6) / 0.4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_cereal::car_capnp::car_params;
+
+    struct NoParams;
+    impl Parameters for NoParams {
+        fn integer(&mut self, _: &'static str) -> Result<i32, Error> {
+            Ok(0)
+        }
+        fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            Ok(0.)
+        }
+        fn boolean(&mut self, _: &'static str) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn string(&mut self, _: &'static str) -> Result<Option<String>, Error> {
+            Ok(None)
+        }
+        fn put_integer(&mut self, _: &'static str, _: i32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn put_boolean(&mut self, _: &'static str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn hyundai() -> Config {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<car_params::Builder<'_>>();
+        cp.set_brand("hyundai");
+        cp.set_openpilot_longitudinal_control(true);
+        Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap()
+    }
+
+    #[test]
+    fn a_held_paddle_runs_the_controller_as_off_and_its_release_restarts_it() {
+        let (config, mut params) = (hyundai(), NoParams);
+        let mut loc = Longitudinal::new(&config, &mut params).unwrap();
+        let mut input = Inputs::default();
+        input.car.speed = 20.;
+        input.longitudinal.speed = 22.;
+        input.longitudinal.acceleration = 0.5;
+        // One controlsd frame with CC.longActive set.
+        let mut frame = |loc: &mut Longitudinal, input: &Inputs| {
+            let on = active(true, &input.car);
+            if !on {
+                loc.reset();
+            }
+            loc.update(&config, &mut params, on, input, None, [-3.5, 2.])
+                .unwrap()[0]
+        };
+        assert!(frame(&mut loc, &input) > 0.);
+        assert_eq!(loc.state, State::Pid);
+        input.car.paddle_pause = true;
+        assert_eq!(frame(&mut loc, &input), 0.);
+        assert_eq!(loc.state, State::Off, "what resets the planner");
+        input.car.paddle_pause = false;
+        assert!(frame(&mut loc, &input) > 0.);
+        assert_eq!(loc.state, State::Pid);
+        assert!(!active(false, &input.car), "never on without longActive");
+    }
+
+    #[test]
+    fn stopping_history_tracks_the_sanitized_command() {
+        let limits = [-2., 1.];
+        let mut last = 0.;
+        assert_eq!(limit_accel(2., limits, &mut last), 1.);
+        assert_eq!(last, 1.);
+        assert!(limit_accel(f64::NAN, limits, &mut last).is_nan());
+        assert_eq!(last, 0.);
+        assert_eq!(limit_accel(-3., limits, &mut last), -2.);
+        assert_eq!(last, -2.);
+    }
+
+    #[test]
+    fn tuning_reuses_buffers_and_keeps_the_previous_set_on_a_bad_value() {
+        let mut gains = Gains::constants(1., 0., 1.);
+        let buffers = (gains.p.y.as_ptr(), gains.i.y.as_ptr());
+        apply_tuning(&mut gains, 2., 0.1, 0.9);
+        assert_eq!(buffers, (gains.p.y.as_ptr(), gains.i.y.as_ptr()));
+        for [p, i, f] in [
+            [f64::NAN, 1., 0.],
+            [3., f64::INFINITY, 0.],
+            [3., 1., f64::NEG_INFINITY],
+        ] {
+            apply_tuning(&mut gains, p, i, f);
+            assert_eq!(gains.p.y, [2.]);
+            assert_eq!(gains.i.y, [0.1]);
+            assert_eq!(gains.f, 0.9);
+        }
+    }
+
+    #[test]
+    fn coasting_needs_current_clear_radar_and_a_matching_plan() {
+        let mut input = Inputs::default();
+        input.stop_object_inputs = true;
+        input.model_checks = true;
+        input.car.can_valid = true;
+        input.car.speed = 21.;
+        input.car.cruise = 72.;
+        input.longitudinal.cruise_target = 72.;
+        input.longitudinal.cruise_source = true;
+        input.longitudinal.coast_target = 20.;
+        input.longitudinal.coast_percent = 10;
+        assert!(eligible_relief(true, &input, 1.) > 0.);
+        input.stop_object_inputs = false;
+        assert_eq!(eligible_relief(true, &input, 1.), 0.);
+        input.stop_object_inputs = true;
+        input.longitudinal.has_lead = true;
+        assert_eq!(eligible_relief(true, &input, 1.), 0.);
+        input.longitudinal.has_lead = false;
+        input.car.can_timeout = true;
+        assert_eq!(eligible_relief(true, &input, 1.), 0.);
+        input.car.can_timeout = false;
+        input.model_checks = false;
+        assert_eq!(eligible_relief(true, &input, 1.), 0.);
+        input.model_checks = true;
+        assert!(eligible_relief(true, &input, 1.) > 0.);
+    }
 }

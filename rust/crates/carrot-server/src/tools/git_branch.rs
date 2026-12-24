@@ -6,13 +6,34 @@ use super::{
 use crate::{json_fields::set, Value};
 
 pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
-    context.progress("fetch --all --prune", 1, 2)?;
-    let fetch = context
-        .git(&["fetch", "--all", "--prune"], 180, true)
-        .await?;
-    if fetch.code != 0 {
-        return context.result(fetch, None);
-    }
+    context.progress("fetch --all --prune --no-tags", 1, 2)?;
+    // Only this device's own branches are fetched. Fetching every branch of the
+    // remotes was cut at the 180 s limit (GBs, 2026-12-21) and listed nothing
+    // but the current one. Tags are skipped, and a slow or failed fetch still
+    // lists the branches.
+    let fetch = match context
+        .fetch_all(&["git", "fetch", "--all", "--prune", "--no-tags"], 180)
+        .await
+    {
+        Ok(fetch) if fetch.code == 0 => fetch,
+        Ok(fetch) => {
+            if context.streaming() {
+                context.append("\n(fetch failed: listing the branches already fetched)\n")?;
+            }
+            fetch
+        }
+        Err(Failure::Timeout) => {
+            if context.streaming() {
+                context.append("\n(fetch timed out: listing the branches already fetched)\n")?;
+            }
+            Completed {
+                streams: None,
+                code: 124,
+                output: "fetch timed out".into(),
+            }
+        }
+        Err(error) => return Err(error),
+    };
     context.progress("git refs", 2, 2)?;
     let local = context
         .git(
@@ -28,6 +49,10 @@ pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
             false,
         )
         .await?;
+    // Other branches are not fetched; list the server's, or the ones already
+    // here when it cannot be asked.
+    let server = context.server_refs().await?;
+    let remote = if server.code == 0 { server } else { remote };
     if context.streaming() && (!local.output.is_empty() || !remote.output.is_empty()) {
         context.append("\n$ git refs\n")?;
         if !local.output.is_empty() {

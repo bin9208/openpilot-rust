@@ -5,6 +5,8 @@ mod config;
 mod decoder;
 mod engine;
 mod events;
+#[cfg(test)]
+mod fast_tests;
 mod files;
 mod gates;
 mod holds;
@@ -18,6 +20,11 @@ mod input_permissions;
 mod ipc;
 mod journal;
 mod learning;
+#[expect(
+    unsafe_code,
+    reason = "audited Linux RFCOMM socket boundary: std and rustix build no sockaddr_rc"
+)]
+pub mod rfcomm_kernel;
 pub mod runtime;
 mod token;
 mod touch;

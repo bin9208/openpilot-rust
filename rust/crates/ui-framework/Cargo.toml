@@ -11,6 +11,7 @@ default = ["native"]
 native = ["openpilot-startup-ui/native"]
 
 [dependencies]
+openpilot-ui-core = { path = "../ui-core" }
 openpilot-startup-ui = { path = "../startup-ui", default-features = false }
 openpilot-runtime-core = { path = "../runtime-core" }
 openpilot-params = { path = "../params" }
@@ -26,23 +27,3 @@ signal-hook = "0.3"
 
 [lints]
 workspace = true
-
-[[example]]
-name = "ui_render"
-required-features = ["native"]
-
-[[example]]
-name = "form_render"
-required-features = ["native"]
-
-[[example]]
-name = "network_render"
-required-features = ["native"]
-
-[[example]]
-name = "polygon_render"
-required-features = ["native"]
-
-[[example]]
-name = "application_run"
-required-features = ["native"]

@@ -4,20 +4,8 @@ use super::{
 };
 use crate::Value;
 
-const NATIVE_REMOTE: &str = "https://github.com/bin9208/openpilot-rust.git";
 pub(super) async fn fetch(context: &Context) -> Result<Reply, Failure> {
-    context.progress("configure native origin", 1, 2)?;
-    let remote = context
-        .git(&["remote", "set-url", "origin", NATIVE_REMOTE], 15, false)
-        .await?;
-    if remote.code != 0 {
-        let added = context
-            .git(&["remote", "add", "origin", NATIVE_REMOTE], 15, false)
-            .await?;
-        if added.code != 0 {
-            return context.result(added, None);
-        }
-    }
+    context.progress("fetch branches from origin", 1, 2)?;
     let configured = context
         .git(&["remote", "set-branches", "origin", "*"], 15, false)
         .await?;
@@ -28,30 +16,19 @@ pub(super) async fn fetch(context: &Context) -> Result<Reply, Failure> {
     if fetched.code != 0 {
         return context.result(fetched, None);
     }
-    let listed = context
-        .git(
-            &[
-                "for-each-ref",
-                "--format=%(refname:strip=3)",
-                "refs/remotes/origin/",
-            ],
-            15,
-            false,
-        )
-        .await?;
-    if listed.code != 0 {
-        return context.result(listed, None);
+    context.progress("list origin branches", 2, 2)?;
+    // Other branches are not fetched; list origin's from the server.
+    let server = context.server_refs().await?;
+    if server.code != 0 {
+        context.append(&format!("{}\n", server.output))?;
+        return context.result(server, None);
     }
-    let branches: std::collections::BTreeSet<_> = listed
+    let branches: std::collections::BTreeSet<_> = server
         .output
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && *line != "HEAD")
+        .filter_map(|line| line.strip_prefix("origin/"))
         .collect();
-    let output = format!(
-        "Native origin configured; existing local branches and other remotes preserved.\n{}",
-        fetched.output
-    );
+    let output = fetched.output;
     context.append(&output)?;
     Ok(Reply::ok(Value::object([
         ("ok", Value::Bool(true)),

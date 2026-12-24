@@ -95,15 +95,35 @@ impl Topic {
         Ok(event.get_named(self.service.name)?)
     }
 
+    /// On-demand topics stay alive between messages, even if the publisher exits.
+    pub fn fresh(&self, now: f64, max_age: f64) -> bool {
+        self.seen
+            && self.alive
+            && self.valid
+            && (0. ..=max_age).contains(&(now - self.receive_time))
+    }
+
     pub fn checks_frequency(&self) -> bool {
         self.service.frequency > 0.99 && !self.ignore_frequency && !self.ignore_alive
     }
+}
+
+/// One service of a mirrored remote SubMaster (see [`State::mirror`]).
+pub struct Mirror<'a> {
+    pub name: &'a str,
+    /// Serialized Event, only when it changed since the last mirror.
+    pub event: Option<&'a [u8]>,
+    pub valid: bool,
+    pub alive: bool,
+    pub receive_time: f64,
+    pub log_mono_time: u64,
 }
 
 pub struct State {
     frame: i64,
     pub update_frequency: f64,
     topics: Vec<Topic>,
+    pending: Vec<message::Reader<OwnedSegments>>,
     indices: HashMap<&'static str, usize>,
     simulation: bool,
     ignore_alive: Vec<String>,
@@ -193,6 +213,7 @@ impl State {
             frame: -1,
             update_frequency,
             topics,
+            pending: Vec::with_capacity(names.len()),
             indices,
             simulation: options.simulation,
             ignore_alive: options.ignore_alive,
@@ -266,10 +287,21 @@ impl State {
         messages: &[Vec<u8>],
         clock: impl FnOnce() -> f64,
     ) -> Result<(), Error> {
-        let messages: Vec<_> = messages
-            .iter()
-            .map(|bytes| read_message(bytes))
-            .collect::<Result<_, _>>()?;
+        self.update_slices(messages.iter().map(Vec::as_slice), clock)
+    }
+
+    pub(crate) fn update_slices<'a>(
+        &mut self,
+        messages: impl Iterator<Item = &'a [u8]>,
+        clock: impl FnOnce() -> f64,
+    ) -> Result<(), Error> {
+        // Decode the entire batch before sampling the clock. Keep only the
+        // vector capacity between frames, including after a short packet.
+        for bytes in messages {
+            let reader = read_message(bytes).inspect_err(|_| self.pending.clear())?;
+            self.pending.push(reader);
+        }
+        let messages = self.pending.drain(..);
         let now = clock();
         self.frame = self.frame.saturating_add(1);
         for topic in &mut self.topics {
@@ -306,6 +338,67 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Apply a SubMaster that runs on another device (the Jetlink HUD
+    /// snapshot): its alive/valid verdicts and receive times are kept as sent,
+    /// already shifted into this process's monotonic clock. A service without
+    /// `event` keeps its last message and is not marked updated.
+    pub fn mirror(&mut self, entries: &[Mirror<'_>]) -> Result<(), Error> {
+        let mut messages = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let index = *self
+                .indices
+                .get(entry.name)
+                .ok_or_else(|| Error::UnknownService(entry.name.to_owned()))?;
+            let message = match entry.event {
+                Some(bytes) => {
+                    let message = read_message(bytes)?;
+                    let event: event::Reader<'_> = message.get_root()?;
+                    let dynamic_value::Reader::Struct(dynamic) = event.into() else {
+                        return Err(Error::Configuration("Event schema must be a struct"));
+                    };
+                    let field = dynamic
+                        .which()?
+                        .ok_or(Error::Configuration("missing Event service"))?;
+                    if field.get_proto().get_name()?.to_str()? != entry.name {
+                        return Err(Error::Configuration("mirrored service identity mismatch"));
+                    }
+                    Some(message)
+                }
+                None => None,
+            };
+            messages.push((index, message));
+        }
+        self.frame = self.frame.saturating_add(1);
+        for topic in &mut self.topics {
+            topic.updated = false;
+        }
+        for (entry, (index, message)) in entries.iter().zip(messages) {
+            let topic = &mut self.topics[index];
+            if let Some(message) = message {
+                topic.seen = true;
+                topic.updated = true;
+                topic.receive_frame = self.frame;
+                topic.message = message;
+            }
+            topic.receive_time = entry.receive_time;
+            topic.log_mono_time = entry.log_mono_time;
+            topic.valid = entry.valid;
+            topic.alive = entry.alive;
+            topic.frequency_ok = entry.alive;
+        }
+        Ok(())
+    }
+
+    /// Every service down: the remote snapshot stopped arriving.
+    pub fn mirror_lost(&mut self) {
+        for topic in &mut self.topics {
+            topic.updated = false;
+            topic.alive = false;
+            topic.valid = false;
+            topic.frequency_ok = false;
+        }
     }
 
     fn all_matching(
@@ -371,4 +464,42 @@ fn default_message(name: &str) -> Result<message::Reader<OwnedSegments>, Error> 
         dynamic.initn_named(name, 0)?;
     }
     read_message(&serialize::write_message_to_words(&message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn car(stamp: u64) -> Vec<u8> {
+        let mut message = message::Builder::new_default();
+        let mut root = message.init_root::<event::Builder>();
+        root.set_valid(true);
+        root.set_log_mono_time(stamp);
+        let _ = root.init_car_state();
+        serialize::write_message_to_words(&message)
+    }
+
+    #[test]
+    fn partial_batch_is_discarded_before_reusing_the_reader_list() -> Result<(), Error> {
+        let mut state = State::new(&["carState", "radarState"], Options::default())?;
+        state.update(1., &[car(10)])?;
+        let storage = state.pending.as_ptr();
+        assert!(state
+            .update_with_clock(&[car(20), Vec::new()], || panic!("incomplete batch"))
+            .is_err());
+        assert_eq!(state.frame(), 0);
+        assert_eq!(state.topic("carState")?.log_mono_time, 10);
+        assert!(state.pending.is_empty());
+        state.update(1.01, &[])?;
+        assert!(!state.topic("carState")?.updated);
+        let next = car(30);
+        state.update_slices(std::iter::once(next.as_slice()), || 1.02)?;
+        let topic = state.topic("carState")?;
+        assert!(topic.updated && topic.valid);
+        assert_eq!(topic.log_mono_time, 30);
+        assert_eq!(topic.receive_time, 1.02);
+        assert_eq!(state.pending.as_ptr(), storage);
+        assert!(state.pending.is_empty());
+        Ok(())
+    }
 }
