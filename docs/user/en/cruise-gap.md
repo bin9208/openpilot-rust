@@ -157,7 +157,7 @@ Range 0–200, step 10, catalog default 10. Zero permits the quickest accelerati
 ## 4. Longitudinal tuning
 
 > [!IMPORTANT]
-> Hyundai, Kia, and Genesis vehicles are fixed at `Kp=1.0`, `Ki=0`, and `Kf=1.0` to preserve safe acceleration and braking tracking. These three gain settings are hidden on those vehicles, and previously stored values are ignored by control. `LongActuatorDelay` remains visible and effective.
+> Hyundai, Kia, and Genesis vehicles other than identified Ray EV Comma Pedal configurations are fixed at `Kp=1.0`, `Ki=0`, and `Kf=1.0` to preserve safe acceleration and braking tracking. These three gain settings are hidden on those vehicles, and previously stored values are ignored by control. `LongActuatorDelay` remains visible and effective.
 
 | Setting | Default | Stored range (step) | Actual scale | Role |
 |---|---:|---:|---:|---|
@@ -167,9 +167,11 @@ Range 0–200, step 10, catalog default 10. Zero permits the quickest accelerati
 | `LongActuatorDelay` | 20 | 0–200 (5) | ×0.01 s | How far ahead in the plan to compensate for response delay |
 
 > [!IMPORTANT]
-> The displayed `LongTuningKiV` title says `×0.01`, but `longcontrol.py` currently applies **×0.001**. Stored `100` is Ki `0.100`, not `1.00`.
+> `LongTuningKiV` applies **stored value ×0.001**. Stored `50` gives Ki `0.050`, and stored `100` gives Ki `0.100`.
 
-Hyundai, Kia, and Genesis do not read the stored `LongTuningKpV`, `LongTuningKiV`, or `LongTuningKf` values. Toyota/Lexus also ignore and hide these three settings. Their dedicated vehicle controller corrects acceleration tracking, so the common controller passes the target through with `Kp=0`, `Ki=0`, and `Kf=1`. Stopping control and acceleration limits remain active. On other brands, the overrides apply only when the vehicle's base longitudinal tune has a single Kp point and a single Ki point. Multi-point vehicle tunes retain their defaults. These gains are also not the primary controller when stock SCC controls acceleration and braking.
+An identified Ray EV Comma Pedal configuration displays Long Kp, Ki and Kf and applies saved values to the existing speed PID using planner target speed minus measured speed. Values are read at controller initialization and approximately once per second afterward. Stored defaults are `100/0/100`. After newly enabling Comma Pedal, reinitialize vehicle control and reopen settings to check the identified configuration.
+
+Other Hyundai, Kia, and Genesis configurations do not read the stored `LongTuningKpV`, `LongTuningKiV`, or `LongTuningKf` values. Toyota/Lexus also ignore and hide these three settings. Their dedicated vehicle controller corrects acceleration tracking, so the common controller passes the target through with `Kp=0`, `Ki=0`, and `Kf=1`. Stopping control and acceleration limits remain active. On other brands, the overrides apply only when the vehicle's base longitudinal tune has a single Kp point and a single Ki point. Multi-point vehicle tunes retain their defaults. These gains are also not the primary controller when stock SCC controls acceleration and braking.
 
 Volkswagen MEB vehicles, including ID.4, use a single base Ki point of zero, so all three gain settings apply. Previously saved values also apply; the default stored values `100/0/100` produce `Kp=1`, `Ki=0`, and `Kf=1`. Updating does not reset saved gains.
 
@@ -180,7 +182,7 @@ Volkswagen MEB vehicles, including ID.4, have single-point Kp and Ki tunes, so s
 - Raising Kf commands more for the same target acceleration in both acceleration and braking directions.
 - Raising delay uses a more future plan point and acts earlier; too much can lead the real car and surge.
 
-On other brands, tune delay first only if acceleration and braking are both consistently late, in 0.05-second steps. Then consider Kf, Kp, and finally Ki. Restore the saved profile immediately if oscillation appears.
+On vehicles with adjustable gains, tune delay first only if acceleration and braking are both consistently late, in 0.05-second steps. Then consider Kf, Kp, and finally Ki. Restore the saved profile immediately if oscillation appears.
 
 <a id="following-gap"></a>
 ## 5. Following gap
@@ -359,6 +361,27 @@ Relaxes cruise braking that would bring a small overspeed back to the set speed.
 Adjust under Settings > Driving > Cruise & Gap > Carrot Cruise. Changes are read approximately once per second while running. Increase the margin to allow more overspeed before normal braking returns, or select 0% to restore existing control.
 
 A zero SCC acceleration request does not guarantee zero regeneration or braking. Actual regeneration and ride comfort depend on the vehicle; driving validation has not yet been completed.
+
+### Carrot Cruise Mode (`CarrotCruiseMode`)
+
+Experimental assistance with the supported Jetlink Springbock base or Springbock with the developer’s NOO v8 add-ons. The default is **0**.
+
+| Mode | Parallax requests |
+| --- | --- |
+| 0 | Off. NOO v8 route steering operates independently. |
+| 1 | Reduce acceleration or request a stop. Stronger braking and existing stop requests are retained. |
+| 2 | Add steering under normal curvature limits. |
+| 3 | Select sections automatically. Turns, forks and crossings after departure can use steering and deceleration. Curves and approaches to a stopped lead only use deceleration. |
+
+With `LfaButtonMode` set to 2, a short LFA press toggles Carrot cruise in modes 1 and 2. Mode 3 starts off each session. A short press toggles automatic selection between off and standby. This does not engage cruise or release a stop. Curve assistance requires `TurnSpeedControlMode` 1 or 2.
+
+Requests require drive gear, calibration, valid inputs and active control permissions. Pedals, soft hold or a response taking 50 ms or longer from inference start prevent their use. Standard steering takes over while the driver steers, during a lane change and for up to 6 seconds after a turn while the wheel unwinds. At highway speeds, small steering corrections are smoothed. Audio is processed locally on the comma. Missing audio is optional and `CARROT_PARALLAX_AUDIO=0` disables it. The displayed lane and lead predictions are separate from MPC inputs.
+
+Normal ACC tracks leads through MPC using radar state. The model lead trajectory setting has been removed. Experimental mode retains its separate model acceleration logic. The developer supplies the NOO graphs for offline evaluation.
+
+### Parallax highway lane centering (`ParallaxLaneAssist`)
+
+Enabled by default under Cruise → Carrot Cruise. At highway speeds, while Parallax steering is in use, lane lines move the car slightly towards the centre of the lane. The setting is read about once per second. Turning it off fades out the centering correction over up to about 0.5 seconds. Existing steering and braking conditions stay in effect. Driver steering, a lane change and other hard cutoffs still cancel the correction immediately.
 
 ### Conditions for `CarrotCruiseDecel` and `CarrotCruiseAtcDecel`
 

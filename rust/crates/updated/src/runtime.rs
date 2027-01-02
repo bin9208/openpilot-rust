@@ -77,6 +77,15 @@ impl LoopState {
                     updater.context.logger,
                     "preserving prepared update until an explicit download request",
                 )?;
+            } else if updater.params.boolean("IsOnroad")? && !user_fetch {
+                // The original runs updated only offroad. Here it stays up
+                // onroad for requests, but the automatic fetch copies the whole
+                // checkout into finalized (GBs) and on a small disk that makes
+                // the deleter remove the drive's logs.
+                report::info(
+                    updater.context.logger,
+                    "skipping fetch while onroad; a download request still runs",
+                )?;
             } else if updater.params.boolean("NetworkMetered")? && !timed_out && !user_fetch {
                 report::info(updater.context.logger, "skipping fetch, connection metered")?;
             } else if wake.request()? == UserRequest::Check {
@@ -90,6 +99,7 @@ impl LoopState {
             self.failed_count = 0;
             Ok(false)
         })();
+        let wait_seconds = wait_seconds(self.failed_count, &attempt);
         let failure = match attempt {
             Ok(true) => {
                 return Ok(Cycle {
@@ -113,6 +123,10 @@ impl LoopState {
                             serde_json::json!({"cmd":command,"output":output,"returncode":code}),
                         )?;
                         format!("command failed: {}\n{output}", python_arguments(command))
+                    }
+                    Error::Storage { .. } => {
+                        report::info(updater.context.logger, &error.to_string())?;
+                        error.to_string()
                     }
                     _ => {
                         report::exception(
@@ -147,10 +161,27 @@ impl LoopState {
         }
         wake.clear_request()?;
         Ok(Cycle {
-            wait_seconds: if self.failed_count > 0 { 300 } else { 5400 },
+            wait_seconds,
             warmup: false,
             failed_count: self.failed_count,
         })
+    }
+}
+/// Seconds to the next cycle: 5 min after a failure, but retrying that soon
+/// would fetch again just to meet the same full disk or fetch time limit.
+fn wait_seconds(failed_count: u64, attempt: &Result<bool, Error>) -> u64 {
+    let wait_long = matches!(
+        attempt,
+        Err(Error::Storage { .. }
+            | Error::Command {
+                code: crate::updater::FETCH_TIMED_OUT,
+                ..
+            })
+    );
+    if failed_count > 0 && !wait_long {
+        300
+    } else {
+        5400
     }
 }
 fn python_arguments(args: &[String]) -> String {
@@ -245,4 +276,30 @@ pub fn run(updater: &mut Updater<'_>, wake: &Wake, cycles: Option<u64>) -> Resul
         wake.sleep(Duration::from_secs(cycle.wait_seconds))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updater::FETCH_TIMED_OUT;
+
+    #[test]
+    fn a_fetch_stopped_at_its_limit_waits_the_full_interval() {
+        let failed = |code| {
+            Err(Error::Command {
+                command: Vec::new(),
+                code,
+                output: String::new(),
+            })
+        };
+        assert_eq!(wait_seconds(1, &failed(FETCH_TIMED_OUT)), 5400);
+        assert_eq!(wait_seconds(1, &failed(128)), 300);
+        let full = Err(Error::Storage {
+            needed_mb: 1,
+            available_mb: 0,
+            floor_mb: 0,
+        });
+        assert_eq!(wait_seconds(1, &full), 5400);
+        assert_eq!(wait_seconds(0, &Ok(false)), 5400);
+    }
 }

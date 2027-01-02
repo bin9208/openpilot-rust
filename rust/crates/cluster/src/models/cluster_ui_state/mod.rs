@@ -157,6 +157,55 @@ pub struct ClusterUiState {
     pub cruise_override_kph: Option<f64>,
     pub cruise_override_label: Option<String>,
     pub cruise_override_color_mode: i64,
+    /// Stock-navi curve/ramp speed (carrot `vehicle_navi_curve_speed_kph`).
+    #[serde(default)]
+    pub vehicle_navi_curve_speed_kph: Option<f64>,
+    #[serde(default)]
+    pub vehicle_navi_curve_is_ramp: bool,
+    /// Stock-navi fork/merge badge (carrot `format_vehicle_navi_junction`).
+    #[serde(default)]
+    pub vehicle_navi_junction_badge: String,
+    /// `CarParams.carFingerprint`, selects the P/R screen car model.
+    #[serde(default)]
+    pub car_fingerprint: String,
+    /// carrotMan position (degrees) for the parked-screen weather when the
+    /// comma's `LastGPSPosition` is not readable (phone HUD).
+    #[serde(default)]
+    pub weather_position: Option<(f64, f64)>,
+    #[serde(default)]
+    pub worldview_connected: bool,
+    #[serde(default)]
+    pub worldview_active: bool,
+    #[serde(default)]
+    pub worldview_align: u8,
+    #[serde(default)]
+    pub worldview_flash_state: u8,
+    #[serde(default)]
+    pub worldview_intent: u8,
+    #[serde(default)]
+    pub worldview_stop_reason: u8,
+    #[serde(default)]
+    pub worldview_n_lanes: u8,
+    #[serde(default)]
+    pub worldview_n_agents: u8,
+    #[serde(default)]
+    pub worldview_infer_ms: f64,
+    #[serde(default)]
+    pub worldview_traj_x: Vec<f64>,
+    #[serde(default)]
+    pub worldview_traj_y: Vec<f64>,
+    #[serde(default)]
+    pub noo_light: u8,
+    #[serde(default)]
+    pub noo_left_arrow: bool,
+    #[serde(default)]
+    pub noo_stop_line_m: Option<f64>,
+    #[serde(default)]
+    pub noo_crosswalk_m: Option<f64>,
+    #[serde(default)]
+    pub noo_left_line: u8,
+    #[serde(default)]
+    pub noo_right_line: u8,
     pub recorded_cutin_active: bool,
     pub recorded_cutin_sound: bool,
     pub alert: Option<ClusterAlert>,

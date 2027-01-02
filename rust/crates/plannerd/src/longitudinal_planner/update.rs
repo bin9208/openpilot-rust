@@ -1,8 +1,9 @@
 use super::{CarrotPlanner, Input, LongControlState, LongitudinalPlanner, Parameters};
 use crate::{
-    lead_obstacles, longitudinal_mpc,
+    carrot::{TrafficState, XState},
+    lead_obstacles, longitudinal_mpc, stop_go_assist,
     turn_accel::{self, TurnInput},
-    types::PlannerMode,
+    types::{MpcSource, PlannerMode},
     Error,
 };
 use num_traits::ToPrimitive;
@@ -65,6 +66,53 @@ impl LongitudinalPlanner {
             !input.enabled
         }) || car.v_cruise == 255.
             || carrot.soft_hold_active != 0;
+        if let Some(stop) = &mut self.tesla_stop {
+            let decision = stop.update(
+                &input.tesla,
+                input.boot_ns,
+                input.enabled,
+                !reset && input.long_active_checks,
+            );
+            if decision.fault {
+                carrot.add_tesla_event(true, mono_clock);
+            } else if decision.warn {
+                carrot.add_tesla_event(false, mono_clock);
+            }
+            self.tesla_blended = self.mpc.mode == PlannerMode::Blended && decision.active;
+            if decision.active {
+                self.mpc.mode = PlannerMode::Acc;
+            }
+            self.stop_line_decision = Some(decision);
+        } else if parameters.integer("NooSignalStop")? == 1 && input.noo.is_some() {
+            // Non-Tesla cars: the NOO model's light and stop line (noo_signal_stop.rs:
+            // gas releases this red only, newest line distance, NooSignalStop default 1).
+            let car = input.noo.clone().unwrap_or_default();
+            let mut decision = self.noo_stop.update(
+                &car,
+                input.boot_ns,
+                input.enabled,
+                !reset && input.long_active_checks,
+            );
+            if self.noo_stop.green_start(&car) && carrot.start_on_noo_green(mono_clock) {
+                decision.reason = "green_start".into();
+            }
+            self.tesla_blended = self.mpc.mode == PlannerMode::Blended && decision.active;
+            if decision.active {
+                self.mpc.mode = PlannerMode::Acc;
+            }
+            self.stop_line_decision = Some(decision.clone());
+            self.noo = Some((car, decision));
+        } else {
+            self.noo_stop = Default::default();
+            self.noo = None;
+            self.stop_line_decision = None;
+            self.tesla_blended = false;
+        }
+        let tesla_stop_distance = self
+            .stop_line_decision
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| maximum(0., d.distance - crate::tesla_traffic_stop::STOP_BUFFER));
         let previous_constraint = !(reset || car.standstill);
         let (limits, mut turn_limits) = if self.mpc.mode == PlannerMode::Acc {
             let limits = [-2., carrot.acceleration(speed)?];
@@ -130,8 +178,14 @@ impl LongitudinalPlanner {
         turn_limits[0] = minimum(turn_limits[0], self.desired_acceleration + 0.05);
         turn_limits[1] =
             lead_obstacles::apply_predecel(turn_limits[1], self.desired_acceleration, cutin);
-        self.update_tracks(input.carrot.radar);
-        let response_enabled = carrot.lead_response > 0
+        let observed = self.observe_tracks(
+            input.carrot.radar,
+            input.carrot.radar_ns,
+            input.carrot.mode_checks && input.tesla.can_valid && !input.tesla.sensors_invalid,
+        );
+        let response_enabled = observed
+            && !car.brake_pressed
+            && carrot.lead_response > 0
             && !carrot.lane_change_active
             && !reset
             && !car.gas_pressed
@@ -158,14 +212,18 @@ impl LongitudinalPlanner {
                 gap_enabled,
                 track_frames: self.track_frames,
                 measured_acceleration: car.a_ego,
-                cutout_enabled: !reset
+                cutout_enabled: observed
+                    && !reset
                     && !car.gas_pressed
+                    && !car.brake_pressed
                     && !input.force_deceleration
                     && !self.should_stop,
+                tesla_stop_distance,
             },
             mono_clock,
         )?;
         self.targets(input, carrot, reset, parameters)?;
+        self.apply_stop_go_assist(input, carrot, reset, turn_limits[1], cruise);
         self.update_coasting(
             input,
             carrot,
@@ -178,26 +236,161 @@ impl LongitudinalPlanner {
             },
             mono_clock,
         );
+        if let Some(decision) = self.stop_line_decision.clone().filter(|d| d.active) {
+            self.coasting_target = 0.;
+            self.coasting.reset();
+            if decision.hold {
+                self.should_stop = true;
+                self.target_speed = 0.;
+                self.target_acceleration = minimum(self.target_acceleration, 0.);
+                self.desired_acceleration = minimum(self.desired_acceleration, 0.);
+            }
+        }
         if signal_owner {
-            self.apply_signal_constraints(&crate::signal::longitudinal::Input {
-                now: mono_clock(),
-                dt: self.dt,
-                prepare_active: carrot.prepare_decision.as_ref().is_some_and(|d| d.active),
-                control_active: carrot.prepare_control_active,
-                hold: carrot.start_decision.as_ref().is_some_and(|d| d.hold),
-                reset,
-                gas: car.gas_pressed,
-                brake: car.brake_pressed,
-                acc: self.mpc.mode == PlannerMode::Acc,
-                lead_one: input.carrot.radar.lead_one.status,
-                lead_two: input.carrot.radar.lead_two.status,
-                lead_one_distance: input.carrot.radar.lead_one.d_rel,
-                lead_two_distance: input.carrot.radar.lead_two.d_rel,
-                soft_hold_active: car.soft_hold_active,
-                ego_speed: car.v_ego,
-                ego_accel: car.a_ego,
-            });
+            // carrot-wip `apply_signal_stop_prepare`: the closed-course model
+            // speed trial runs only when nothing else owns the target.
+            let mut course = self.model_course.take();
+            let traffic = self
+                .stop_line_decision
+                .as_ref()
+                .is_some_and(|d| d.active || d.warn || d.fault);
+            let planner_blocked = reset
+                || self.fcw
+                || self.mpc.mode != PlannerMode::Acc
+                || traffic
+                || self.mpc.solution_status != 0
+                || self.mpc.source != MpcSource::Cruise;
+            let now = mono_clock();
+            let view = crate::signal::course::View {
+                carrot,
+                car,
+                model: input.carrot.model,
+                radar: input.carrot.radar,
+                model_ns: input.carrot.model_ns,
+                can_valid: input.tesla.can_valid,
+                drive: input.tesla.drive,
+                enabled: input.enabled,
+                experimental: input.experimental,
+                force_decel: input.force_deceleration,
+                long_active: input.long_active_checks,
+            };
+            let mut switch = || parameters.integer("ModelVSignalDecel").ok().map(|v| v != 0);
+            let step = |accel: f64, s: crate::signal::longitudinal::CourseStep| {
+                let Some(session) = course.as_mut() else {
+                    return accel;
+                };
+                let blocked = s.prepare_active
+                    || planner_blocked
+                    || s.should_stop
+                    || s.coasting > 0.
+                    || !(0. < s.elapsed && s.elapsed <= crate::signal::course::MAX_GAP_S);
+                session.limit(&mut switch, &view, accel, s.previous, now, blocked)
+            };
+            self.apply_signal_constraints(
+                &crate::signal::longitudinal::Input {
+                    now,
+                    dt: self.dt,
+                    prepare_active: carrot.prepare_decision.as_ref().is_some_and(|d| d.active),
+                    control_active: carrot.prepare_control_active,
+                    hold: !crate::signal::start::departed_signal_stop(car.v_ego)
+                        && carrot.start_decision.as_ref().is_some_and(|d| d.hold),
+                    reset,
+                    gas: car.gas_pressed,
+                    brake: car.brake_pressed,
+                    acc: self.mpc.mode == PlannerMode::Acc,
+                    lead_one: input.carrot.radar.lead_one.status,
+                    lead_two: input.carrot.radar.lead_two.status,
+                    lead_one_distance: input.carrot.radar.lead_one.d_rel,
+                    lead_two_distance: input.carrot.radar.lead_two.d_rel,
+                    soft_hold_active: car.soft_hold_active,
+                    ego_speed: car.v_ego,
+                    ego_accel: car.a_ego,
+                },
+                step,
+            );
+            self.model_course = course;
+        } else {
+            self.model_course_active = false;
         }
         Ok(warning)
+    }
+
+    fn apply_stop_go_assist(
+        &mut self,
+        input: &Input<'_>,
+        carrot: &CarrotPlanner,
+        reset: bool,
+        accel_max: f64,
+        v_cruise: f64,
+    ) {
+        let car = input.carrot.car;
+        self.since_standstill = if car.standstill {
+            0.0
+        } else {
+            self.since_standstill + self.dt
+        };
+        let mode = carrot.config.stop_go_assist;
+        if mode <= 0
+            || reset
+            || self.mpc.mode != PlannerMode::Acc
+            || car.gas_pressed
+            || car.brake_pressed
+            || carrot.soft_hold_active != 0
+            || carrot.lane_change_active
+        {
+            return;
+        }
+        let lead = &input.carrot.radar.lead_one;
+        let allow_relax = !input.force_deceleration
+            && self.mpc.source == MpcSource::Lead0
+            && !input.carrot.radar.lead_two.status;
+        let stop_strength = carrot.config.stop_go_stop_strength.clamp(0, 10);
+        let start_strength = carrot.config.stop_go_start_strength.clamp(0, 10);
+        let mut a_target = self.target_acceleration;
+        if mode >= 1 && stop_strength > 0 {
+            a_target = stop_go_assist::stop_guard_scaled(
+                a_target,
+                car.v_ego,
+                lead,
+                carrot.config.stop_distance,
+                stop_strength,
+            );
+        }
+        if mode >= 3 && allow_relax {
+            a_target = stop_go_assist::soft_stop(a_target, car.v_ego, lead);
+        }
+        if mode >= 2
+            && start_strength > 0
+            && allow_relax
+            && v_cruise > car.v_ego
+            && accel_max > 0.0
+            && !matches!(carrot.x_state, XState::E2eStop | XState::E2eStopped)
+            && carrot.traffic_state != TrafficState::Red
+            // Neither may it cross a red stop line (Tesla CAN or the NOO model).
+            && !self.stop_line_decision.as_ref().is_some_and(|d| d.active)
+            && stop_go_assist::departure_go(
+                car.v_ego,
+                lead,
+                self.since_standstill,
+                self.track_frames[0] >= 3,
+            )
+        {
+            self.should_stop = false;
+            let cap = stop_go_assist::depart_accel(start_strength)
+                .min(accel_max)
+                .min((v_cruise - car.v_ego) / self.dt);
+            a_target = a_target.max(cap);
+        }
+        if a_target != self.target_acceleration {
+            let v_next = (car.v_ego + a_target * self.dt).max(0.0);
+            if a_target < self.target_acceleration {
+                self.target_speed = self.target_speed.min(v_next);
+                self.desired_acceleration = self.desired_acceleration.min(a_target);
+            } else {
+                self.target_speed = self.target_speed.max(v_next);
+                self.desired_acceleration = self.desired_acceleration.max(a_target);
+            }
+            self.target_acceleration = a_target;
+        }
     }
 }

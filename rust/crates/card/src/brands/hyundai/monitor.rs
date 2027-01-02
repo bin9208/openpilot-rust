@@ -111,29 +111,106 @@ impl Monitor {
             }
             123 => {
                 if config.candidate == "KIA_PV5" {
-                    inputs.capture(
-                        (Channel::Pt, "CANFD_HDA_INFO_364", "hda_info_4a3"),
-                        false,
-                        now,
-                    )?;
-                    inputs.capture(
-                        (Channel::Pt, "CANFD_NAVI_PROFILE_093", "navi_profile_4be"),
-                        false,
-                        now,
-                    )?;
+                    for (name, key) in [
+                        ("CANFD_HDA_INFO_364", "hda_info_4a3"),
+                        ("CANFD_NAVI_SEGMENT_099", "navi_curve_segment_099"),
+                        ("CANFD_NAVI_PROFILE_093", "navi_profile_4be"),
+                        ("CANFD_NAVI_PROSHORT_094", "navi_proshort_094"),
+                        ("CANFD_NAVI_RAMP_098", "navi_ramp_098"),
+                        ("CANFD_NAVI_STUB_09A", "navi_stub_09a"),
+                    ] {
+                        inputs.capture((Channel::Pt, name, key), false, now)?;
+                    }
                     inputs.capture(
                         (Channel::Alt, "CANFD_NAVI_STATUS_380", "navi_status_380"),
                         false,
                         now,
                     )?;
                 } else {
+                    let ev4 = config.candidate == "KIA_EV4";
                     for (name, key) in [
-                        ("HDA_INFO_4A3", "hda_info_4a3"),
+                        (
+                            if ev4 {
+                                "CANFD_HDA_INFO_364"
+                            } else {
+                                "HDA_INFO_4A3"
+                            },
+                            "hda_info_4a3",
+                        ),
                         ("NEW_MSG_4B4", "navi_position_4b4"),
-                        ("NEW_MSG_4B9", "navi_segment_4b9"),
-                        ("NEW_MSG_4BE", "navi_profile_4be"),
+                        (
+                            if ev4 {
+                                "CANFD_NAVI_SEGMENT_099"
+                            } else {
+                                "NEW_MSG_4B9"
+                            },
+                            "navi_segment_4b9",
+                        ),
+                        (
+                            if ev4 {
+                                "CANFD_NAVI_PROFILE_093"
+                            } else {
+                                "NEW_MSG_4BE"
+                            },
+                            "navi_profile_4be",
+                        ),
+                        (
+                            if ev4 {
+                                "CANFD_NAVI_PROSHORT_094"
+                            } else {
+                                "NEW_MSG_4BA"
+                            },
+                            "navi_proshort_094",
+                        ),
+                        (
+                            if ev4 {
+                                "CANFD_NAVI_STUB_09A"
+                            } else {
+                                "NEW_MSG_4BF"
+                            },
+                            "navi_stub_09a",
+                        ),
                     ] {
                         inputs.capture((Channel::Pt, name, key), false, now)?;
+                    }
+                    if config.candidate == super::parser_inputs::GV80_PE {
+                        inputs.capture(
+                            (
+                                Channel::Pt,
+                                super::parser_inputs::GV80_PE_RAMP,
+                                "navi_ramp_098",
+                            ),
+                            false,
+                            now,
+                        )?;
+                        inputs.capture(
+                            (Channel::Alt, "CANFD_NAVI_STATUS_380", "navi_status_380"),
+                            false,
+                            now,
+                        )?;
+                    }
+                    if ev4 {
+                        inputs.capture(
+                            (Channel::Pt, "CANFD_NAVI_RAMP_098", "navi_ramp_098"),
+                            false,
+                            now,
+                        )?;
+                    } else {
+                        inputs.capture(
+                            (Channel::Pt, "NEW_MSG_4B7", "navi_proshort_4b7"),
+                            false,
+                            now,
+                        )?;
+                        inputs.capture(
+                            (Channel::Pt, "NEW_MSG_4B0", "navi_ramp_4b0"),
+                            false,
+                            now,
+                        )?;
+                        inputs.capture(
+                            (Channel::Pt, "NEW_MSG_4B8", "navi_profile_4b8"),
+                            false,
+                            now,
+                        )?;
                     }
                 }
                 inputs.capture(
@@ -177,6 +254,17 @@ impl Monitor {
                     false,
                     now,
                 )?;
+                // carrot 51058773: optional front-corner BSD, brake lamp and IMU.
+                let front = ("BLINDSPOTS_FRONT_CORNER_1", "blindspots_front_corner_1");
+                if !inputs.capture((Channel::Pt, front.0, front.1), true, now)? {
+                    inputs.capture((Channel::Cam, front.0, front.1), true, now)?;
+                }
+                inputs.capture(
+                    (Channel::Pt, "BRAKE_LIGHT_412", "brake_light_412"),
+                    true,
+                    now,
+                )?;
+                inputs.capture((Channel::Pt, "IMU_01_10MS", "imu_01_10ms"), true, now)?;
             }
             126 => {
                 inputs.capture(
@@ -261,7 +349,10 @@ mod tests {
             pt: Parser::new(dbc, 0, 1_000_000_000),
             cam,
             alt: None,
+            pedal: None,
+            navi_tbt: None,
             captures: BTreeMap::new(),
+            values_cache: Default::default(),
         }
     }
     fn receive(inputs: &mut Inputs, now: u64, frame: Option<Frame>) {

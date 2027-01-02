@@ -20,7 +20,7 @@ pub use daemon::run;
 pub use process::Tick;
 pub use signals::Inputs as SignalInputs;
 
-pub const SERVICES: [&str; 11] = [
+pub const SERVICES: [&str; 13] = [
     "carControl",
     "carState",
     "controlsState",
@@ -32,8 +32,17 @@ pub const SERVICES: [&str; 11] = [
     "carrotMan",
     "livePose",
     "carrotNavi",
+    // drivingd NOO auxiliary head: light and stop line (NooSignalStop).
+    "nooAux",
+    // World-View direct longitudinal & flashing-red plan (`worldviewd`).
+    "worldViewPlan",
 ];
-pub const PUBLICATIONS: [&str; 3] = ["longitudinalPlan", "driverAssistance", "lateralPlan"];
+pub const PUBLICATIONS: [&str; 4] = [
+    "longitudinalPlan",
+    "driverAssistance",
+    "lateralPlan",
+    "nooStop",
+];
 
 pub struct Planner {
     config: Config,
@@ -45,6 +54,7 @@ pub struct Planner {
     departure: LaneDeparture,
     live_tracks: bool,
     model_frame: u64,
+    last_model_ns: u64,
     last_longitudinal_ns: u64,
     signals: signals::RuntimeSignals,
 }
@@ -89,6 +99,7 @@ impl Planner {
                 departure,
                 live_tracks,
                 model_frame: 0,
+                last_model_ns: 0,
                 last_longitudinal_ns: 0,
                 signals: signals::RuntimeSignals::new_at(signal_mode, signal_constructed_at),
             },
@@ -174,7 +185,7 @@ fn options(live_tracks: bool) -> Options {
         } else {
             Poll::One("modelV2".into())
         },
-        ignore_frequency: vec!["radarState".into()],
+        ignore_frequency: vec!["radarState".into(), "worldViewPlan".into()],
         ..Options::default()
     }
 }

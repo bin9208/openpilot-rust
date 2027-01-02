@@ -60,6 +60,8 @@ impl Monitor {
     }
 }
 pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Error> {
+    // About 0.35 s of CPU: finish it before FIFO 53 on core 6, which camerad shares.
+    let numerics = Numerics::load(numerics)?;
     platform::configure()?;
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
@@ -84,7 +86,7 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
         log_site!(),
         Record::text(Level::Info, "controlsd got CarParams".into()),
     )?;
-    let interface = ControlInterface::new(&config, &mut params, assets, Numerics::load(numerics)?)?;
+    let interface = ControlInterface::new(&config, &mut params, assets, numerics)?;
     let mut subscriber = SubMaster::for_runtime(
         &SERVICES,
         Options {
@@ -95,9 +97,23 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
     let mut publisher = PubMaster::for_runtime(&["carControl", "controlsState"])?;
     let mut controls = Controls::new(config, interface, &mut params)?;
     let mut monitor = Monitor::default();
+    let mut model = crate::inputs::Model::default();
     while !stop.load(Ordering::Relaxed) {
         subscriber.update(Duration::from_millis(15))?;
-        let input = crate::input_decode::decode(&subscriber.state, platform::monotonic())?;
+        if subscriber.state.topic("modelV2")?.updated {
+            use crate::parameters::Parameters;
+            model = crate::input_decode::decode_model(
+                &subscriber.state,
+                params.integer("LanelessCentering")? > 0
+                    || params.integer("JetlinkLaneChangeBoost")? > 100
+                    || params.integer("PocketLaneHold")? > 0,
+            )?;
+        }
+        let input = crate::input_decode::decode_with_model(
+            &subscriber.state,
+            platform::monotonic(),
+            model,
+        )?;
         let command = controls.control(&input, &mut params)?;
         for error in &command.errors {
             logger.emit(log_site!(), Record::text(Level::Error, error.clone()))?;
@@ -108,6 +124,7 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
             })?;
         publisher.send("controlsState", &packets[0])?;
         publisher.send("carControl", &packets[1])?;
+        model = input.model;
         monitor.monitor(platform::monotonic);
         if frames.is_some_and(|limit| monitor.frames >= limit) {
             break;

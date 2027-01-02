@@ -19,7 +19,19 @@ pub enum Error {
 
 pub struct SubMaster {
     pub state: State,
-    subscriptions: MultiSubscriber,
+    /// `None`: fed through [`State::mirror`], no local transport.
+    subscriptions: Option<MultiSubscriber>,
+    ready_indices: Vec<usize>,
+    packets: Vec<Vec<u8>>,
+}
+
+// Packet storage belongs to a subscription, independent of poll order.
+// receive_one_into clears empty queues. Unpolled slots may still hold old data.
+fn received<'a>(ready: &'a [usize], packets: &'a [Vec<u8>]) -> impl Iterator<Item = &'a [u8]> {
+    ready
+        .iter()
+        .map(move |&index| packets[index].as_slice())
+        .filter(|bytes| !bytes.is_empty())
 }
 
 impl SubMaster {
@@ -43,6 +55,16 @@ impl SubMaster {
         Self::open(names, options, true)
     }
 
+    /// State only, for services mirrored from another device.
+    pub fn detached(names: &[&str], options: Options) -> Result<Self, Error> {
+        Ok(Self {
+            state: State::new(names, options)?,
+            subscriptions: None,
+            ready_indices: Vec::new(),
+            packets: Vec::new(),
+        })
+    }
+
     fn open(names: &[&str], options: Options, isolated: bool) -> Result<Self, Error> {
         let state = State::new(names, options)?;
         let specifications: Vec<_> = state
@@ -61,14 +83,22 @@ impl SubMaster {
         };
         Ok(Self {
             state,
-            subscriptions,
+            subscriptions: Some(subscriptions),
+            ready_indices: Vec::with_capacity(names.len()),
+            packets: vec![Vec::new(); names.len()],
         })
     }
 
     pub fn update(&mut self, timeout: Duration) -> Result<(), Error> {
-        let messages = self.subscriptions.receive(timeout)?;
-        let messages: Vec<_> = messages.into_iter().map(|message| message.bytes).collect();
-        Ok(self.state.update_with_clock(&messages, || {
+        let Some(subscriptions) = &mut self.subscriptions else {
+            return Ok(());
+        };
+        subscriptions.poll_ready_into(timeout, &mut self.ready_indices)?;
+        for &index in &self.ready_indices {
+            subscriptions.receive_one_into(index, &mut self.packets[index])?;
+        }
+        let messages = received(&self.ready_indices, &self.packets);
+        Ok(self.state.update_slices(messages, || {
             let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
             now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
         })?)
@@ -133,5 +163,22 @@ impl PubMaster {
         self.publishers
             .get_mut(name)
             .ok_or_else(|| state::Error::UnknownService(name.to_owned()).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::received;
+
+    #[test]
+    fn only_nonempty_packets_in_poll_order_reach_the_decoder() {
+        let mut packets = [vec![1], vec![2], vec![3], Vec::new()];
+        let first: Vec<_> = received(&[2, 3, 0], &packets).collect();
+        assert_eq!(first, [packets[2].as_slice(), packets[0].as_slice()]);
+        packets[2].clear();
+        assert_eq!(received(&[2, 0], &packets).count(), 1);
+        assert_eq!(received(&[], &packets).count(), 0);
+        packets[2].push(4);
+        assert_eq!(received(&[2], &packets).next(), Some(&[4][..]));
     }
 }

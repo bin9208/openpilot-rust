@@ -26,6 +26,8 @@ pub const ANGLE_CONTROL: u32 = 1 << 24;
 pub const FCEV: u32 = 1 << 25;
 pub const ALT_LIMITS_2: u32 = 1 << 26;
 pub const CLUSTER_DIRECT_TX: u32 = 1 << 27;
+pub const CANFD_SPAS_BLINKERS: u32 = 1 << 28;
+pub const PEDAL_INTERCEPTOR: u32 = 1 << 29;
 pub const CC_ONLY_CAR: u32 = 1 << 31;
 
 pub mod ext {
@@ -42,6 +44,19 @@ pub mod ext {
     pub const EV_MODE_230: u32 = 1 << 16;
     pub const BOSCH_RADAR: u32 = 1 << 17;
     pub const BOSCH_RADAR_BUS1: u32 = 1 << 18;
+    /// The camera's ADRV_0x1EA is DLC 32: an external indicator hold can be
+    /// carried in it (carrot 6af3073e3).
+    pub const CANFD_INDICATOR_HOLD: u32 = 1 << 19;
+    /// `CanfdBlinkerKickNoLever`: the Kick runs on a car with stock SPAS but
+    /// no 0x3C1 lever message; drivingd must not treat it as a verified-lever
+    /// Kick car (it isolates the lamp through the ownership journal instead).
+    pub const KICK_NO_LEVER: u32 = 1 << 20;
+    /// `CanfdBlinkerKickNoStock`: the Kick runs on a car with no stock SPAS
+    /// sender (no APRK); always together with `KICK_NO_LEVER`.
+    pub const KICK_NO_STOCK: u32 = 1 << 21;
+    /// carrot 9f212fae5 `CANFD_ALT_BLINKER_STALKS` (2**20 there, taken here by
+    /// `KICK_NO_LEVER`): the ECAN 0x417/DLC8 lever is used instead of 0x3C1.
+    pub const CANFD_ALT_BLINKER_STALKS: u32 = 1 << 22;
 }
 
 pub mod safety {
@@ -56,4 +71,14 @@ pub mod safety {
     pub const FCEV_GAS: u16 = 256;
     pub const ALT_LIMITS_2: u16 = 512;
     pub const CLUSTER_DIRECT_TX: u16 = 2048;
+    pub const CANFD_SPAS_BLINKERS: u16 = 4096;
+    pub const PEDAL_INTERCEPTOR: u16 = 8192;
+    pub const PEDAL_INTERCEPTOR_RAY: u16 = 16384;
+    /// Observed SPAS + stalk contract on the camera-SCC harness: panda
+    /// admits the Kick ids behind stock SPAS frames.
+    pub const CANFD_BLINKER_KICK: u16 = 32768;
+    /// `ClassicCgwBlinker` on a classic-CAN car (hyundai / hyundaiLegacy
+    /// models only): panda admits our CGW1 (0x541) right behind the stock
+    /// one. A bit no other Hyundai model or consumer reads.
+    pub const CLASSIC_CGW_BLINKER: u16 = 1024;
 }

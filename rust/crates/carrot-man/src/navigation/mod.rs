@@ -16,6 +16,7 @@ pub struct NavigationRuntime {
     legacy_pending: Vec<(String, legacy::Auxiliary)>,
     v2_session: String,
     v2_sequence: u64,
+    v2_lane: Option<(f64, v2::Lane)>,
     v2_items: BTreeMap<&'static str, (u64, f64)>,
     projector: projection::Projector,
 }
@@ -30,7 +31,10 @@ impl NavigationRuntime {
         self.store.accept(snapshot, now)
     }
 
-    pub fn select(&mut self, now: f64) -> Result<Projected, &'static str> {
+    /// `odometer`: the car's distance travelled (m), which keeps the turn
+    /// guidance and route while the car stands still (`sources::hold`).
+    pub fn select(&mut self, now: f64, odometer: Option<f64>) -> Result<Projected, &'static str> {
+        self.store.guidance_hold.set_odometer(odometer);
         let selection = self.store.select(now)?;
         Ok(self.projector.project(selection))
     }

@@ -2,11 +2,13 @@ mod agent;
 mod client;
 mod digits;
 mod error;
+pub mod gatt;
 mod integer;
 mod objects;
 mod pairing;
 mod peer;
 pub mod policy;
+mod raw;
 mod state;
 mod wire;
 

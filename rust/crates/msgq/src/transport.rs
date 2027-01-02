@@ -84,6 +84,8 @@ pub struct Subscriber {
 pub struct Subscription<'a> {
     pub endpoint: &'a str,
     pub capacity: usize,
+    /// False: messages here never wake the thread. They are read when a polled
+    /// queue is ready or the timeout ends.
     pub polled: bool,
 }
 
@@ -129,7 +131,10 @@ impl MultiSubscriber {
         *queue = if active {
             Some(Queue::open(
                 &endpoint.name,
-                Kind::Subscriber { conflate: false },
+                Kind::Subscriber {
+                    conflate: false,
+                    notify: endpoint.polled,
+                },
                 endpoint.capacity,
                 Namespace::Runtime,
             )?)
@@ -155,6 +160,28 @@ impl MultiSubscriber {
     /// Poll without consuming packets; callers control drain limits and stop checks.
     pub fn poll_ready(&mut self, timeout: Duration) -> Result<Vec<usize>, Error> {
         self.poll(milliseconds(timeout)?)
+    }
+
+    /// Like `poll_ready`, reusing the caller's index list. Discard partial
+    /// scans on error so a previous wakeup cannot be replayed.
+    pub fn poll_ready_into(
+        &mut self,
+        timeout: Duration,
+        ready: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        milliseconds(timeout)
+            .and_then(|ms| self.poll_into(ms, None, ready))
+            .inspect_err(|_| ready.clear())
+    }
+
+    /// `poll_ready`, returning no earlier than `not_before`: messages that
+    /// arrive meanwhile are collected in one scan (see `queue::poll_not_before`).
+    pub fn poll_ready_not_before(
+        &mut self,
+        timeout: Duration,
+        not_before: std::time::Instant,
+    ) -> Result<Vec<usize>, Error> {
+        self.poll_with(milliseconds(timeout)?, Some(not_before))
     }
 
     pub fn receive_one(&mut self, index: usize) -> Result<Option<Vec<u8>>, Error> {
@@ -204,7 +231,10 @@ impl MultiSubscriber {
             } else {
                 Some(Queue::open(
                     specification.endpoint,
-                    Kind::Subscriber { conflate },
+                    Kind::Subscriber {
+                        conflate,
+                        notify: specification.polled,
+                    },
                     specification.capacity,
                     namespace,
                 )?)
@@ -224,11 +254,31 @@ impl MultiSubscriber {
     }
 
     fn poll(&mut self, timeout_ms: i32) -> Result<Vec<usize>, Error> {
+        self.poll_with(timeout_ms, None)
+    }
+
+    fn poll_with(
+        &mut self,
+        timeout_ms: i32,
+        not_before: Option<std::time::Instant>,
+    ) -> Result<Vec<usize>, Error> {
         let mut ready = Vec::with_capacity(self.queues.len());
-        queue::poll(timeout_ms, || {
+        self.poll_into(timeout_ms, not_before, &mut ready)?;
+        Ok(ready)
+    }
+
+    fn poll_into(
+        &mut self,
+        timeout_ms: i32,
+        not_before: Option<std::time::Instant>,
+        ready: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let endpoints = &self.endpoints;
+        let queues = &mut self.queues;
+        let scan = || {
             ready.clear();
-            for (index, queue) in self.queues.iter_mut().enumerate() {
-                if self.endpoints[index].polled {
+            for (index, queue) in queues.iter_mut().enumerate() {
+                if endpoints[index].polled {
                     if let Some(queue) = queue {
                         if queue.ready()? {
                             ready.push(index);
@@ -237,13 +287,17 @@ impl MultiSubscriber {
                 }
             }
             Ok(!ready.is_empty())
-        })?;
+        };
+        match not_before {
+            Some(not_before) => queue::poll_not_before(timeout_ms, not_before, scan)?,
+            None => queue::poll(timeout_ms, scan)?,
+        }
         for (index, queue) in self.queues.iter().enumerate() {
             if queue.is_some() && !self.endpoints[index].polled {
                 ready.push(index);
             }
         }
-        Ok(ready)
+        Ok(())
     }
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Vec<QueuedMessage>, Error> {
@@ -278,12 +332,136 @@ impl Subscriber {
         namespace: Namespace,
     ) -> Result<Self, Error> {
         Ok(Self {
-            queue: Queue::open(endpoint, Kind::Subscriber { conflate }, capacity, namespace)?,
+            queue: Queue::open(
+                endpoint,
+                Kind::Subscriber {
+                    conflate,
+                    notify: true,
+                },
+                capacity,
+                namespace,
+            )?,
             thread: PhantomData,
         })
     }
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, Error> {
         self.queue.receive(milliseconds(timeout)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, MultiSubscriber, Publisher, Subscriber, Subscription};
+    use crate::{VisionClient, VisionStream};
+    use nix::sys::signal::{SigSet, Signal};
+
+    #[test]
+    fn an_idle_or_failed_poll_cannot_replay_an_earlier_wakeup() {
+        let mut sub = MultiSubscriber::lazy_for_runtime(&[Subscription {
+            endpoint: "carState",
+            capacity: 256_000,
+            polled: true,
+        }])
+        .unwrap();
+        let mut ready = vec![0];
+        let storage = ready.as_ptr();
+        sub.poll_ready_into(Duration::ZERO, &mut ready).unwrap();
+        assert!(ready.is_empty());
+        ready.push(0);
+        assert!(sub.poll_ready_into(Duration::MAX, &mut ready).is_err());
+        assert!(ready.is_empty());
+        assert_eq!(ready.as_ptr(), storage);
+    }
+
+    fn take_signal(set: &SigSet) -> bool {
+        let mut pending = std::mem::MaybeUninit::uninit();
+        // SAFETY: sigpending initializes the set it is given.
+        let pending = unsafe {
+            assert_eq!(libc::sigpending(pending.as_mut_ptr()), 0);
+            SigSet::from_sigset_t_unchecked(pending.assume_init())
+        };
+        pending.contains(Signal::SIGUSR2) && set.wait().is_ok()
+    }
+
+    #[test]
+    fn only_polled_queues_signal_the_reader_also_after_eviction() {
+        const NAME: &str =
+            "transport::tests::only_polled_queues_signal_the_reader_also_after_eviction";
+        if std::env::var_os("MSGQ_SIGNAL_TEST").is_none() {
+            let dir = tempfile::Builder::new()
+                .prefix("msgq_rust-probe-signal-")
+                .tempdir_in("/dev/shm")
+                .unwrap();
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("OPENPILOT_PREFIX", name.strip_prefix("msgq_").unwrap())
+                .env("MSGQ_SIGNAL_TEST", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let publisher = |name| Publisher::with_capacity(name, 4096).unwrap();
+        let [mut a, mut b] = ["a", "b"].map(publisher);
+        let mut sub =
+            MultiSubscriber::new(&[("a", true), ("b", false)].map(|(endpoint, polled)| {
+                Subscription {
+                    endpoint,
+                    capacity: 4096,
+                    polled,
+                }
+            }))
+            .unwrap();
+        let mut signal = SigSet::empty();
+        signal.add(Signal::SIGUSR2);
+        signal.thread_block().unwrap();
+        for round in 0..2 {
+            b.send(b"b").unwrap();
+            assert!(!take_signal(&signal), "round {round}");
+            a.send(b"a").unwrap();
+            assert!(take_signal(&signal), "round {round}");
+            let messages = sub.receive(Duration::ZERO).unwrap();
+            assert_eq!(
+                messages.iter().map(|m| &m.bytes[..]).collect::<Vec<_>>(),
+                [b"a", b"b"]
+            );
+            // Reopening evicts the readers and signals the one that waits; the next
+            // look registers both again.
+            drop(b);
+            b = publisher("b");
+            assert!(!take_signal(&signal), "round {round}");
+            drop(a);
+            a = publisher("a");
+            assert!(take_signal(&signal), "round {round}");
+            assert!(sub.receive(Duration::ZERO).unwrap().is_empty());
+        }
+
+        // The other ways to register: one queue, a camera, a lazy batch.
+        const CAMERA: usize = 1024 * 1024;
+        let queues = [
+            ("one", 4096, true),
+            ("visionipc_test_0", CAMERA, true),
+            ("lazy_polled", 4096, true),
+            ("lazy_unpolled", 4096, false),
+        ];
+        // Publishers first: opening one evicts its readers.
+        let mut publishers =
+            queues.map(|(name, capacity, _)| Publisher::with_capacity(name, capacity).unwrap());
+        let _one = Subscriber::with_capacity("one", false, 4096).unwrap();
+        let _camera = VisionClient::new("test", VisionStream::Road, true).unwrap();
+        let lazy = [&queues[2], &queues[3]].map(|&(endpoint, capacity, polled)| Subscription {
+            endpoint,
+            capacity,
+            polled,
+        });
+        let mut lazy = MultiSubscriber::lazy_for_runtime(&lazy).unwrap();
+        lazy.set_active(0, true).unwrap();
+        lazy.set_active(1, true).unwrap();
+        for (publisher, (name, _, signals)) in publishers.iter_mut().zip(queues) {
+            publisher.send(b"x").unwrap();
+            assert_eq!(take_signal(&signal), signals, "{name}");
+        }
     }
 }

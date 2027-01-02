@@ -1,5 +1,7 @@
+pub(crate) mod jetson;
+pub(crate) mod noo;
 pub mod common;
-pub mod presentation;
+pub use openpilot_ui_core::presentation;
 mod renderer;
 pub mod style;
 pub use renderer::{Hud, Snapshot};

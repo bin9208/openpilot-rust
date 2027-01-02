@@ -9,6 +9,8 @@ pub struct CarState {
     pub v_ego_cluster: f64,
     pub v_cruise: f64,
     pub cruise_speed: f64,
+    /// cruiseState.speedCluster (m/s).
+    pub cruise_speed_cluster: f64,
     pub log_carrot: String,
     pub speed_limit: f64,
     pub speed_limit_distance: f64,
@@ -18,12 +20,38 @@ pub struct CarState {
     pub vehicle_navi_speed: f64,
     pub vehicle_navi_section_active: bool,
     pub vehicle_navi_available: bool,
+    pub vehicle_navi_curve_distance: f64,
+    pub vehicle_navi_curve_speed: f64,
+    pub vehicle_navi_curve_curvature: f64,
+    pub vehicle_navi_curve_route_active: bool,
+    pub vehicle_navi_curve_route_state: u8,
+    pub vehicle_navi_curve_target_speed: f64,
+    pub vehicle_navi_curve_is_ramp: bool,
+    pub vehicle_navi_curve_road_allowed: bool,
+    pub vehicle_navi_junction_type: u8,
+    pub vehicle_navi_junction_side: u8,
+    pub vehicle_navi_junction_distance: f64,
+    pub vehicle_navi_junction_lane: u8,
+    pub vehicle_navi_frw_info: u8,
+    /// Stock guidance (0x2A3/ADASIS): -1 inactive, 1..8 xTurnInfo, 9 straight,
+    /// 10 roundabout guidance; distance m, raw display type, source (2 ADASIS).
+    pub vehicle_navi_turn_info: i64,
+    pub vehicle_navi_turn_distance: f64,
+    pub vehicle_navi_turn_display_type: u8,
+    pub vehicle_navi_turn_source: u8,
+    pub vehicle_navi_current_lane: u8,
+    pub vehicle_navi_lane_count: u8,
+    pub vehicle_navi_controlled_access_road: bool,
+    pub navi_motorway: bool,
     pub gas_pressed: bool,
     pub brake_pressed: bool,
     pub steering_pressed: bool,
     pub steering_torque: f64,
+    pub steering_angle_deg: f64,
     pub can_valid: bool,
     pub can_timeout: bool,
+    pub left_blindspot: bool,
+    pub right_blindspot: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -107,6 +135,15 @@ pub struct NavigationState {
     pub turn_info: i64,
     pub next_turn_info: i64,
     pub x_turn_distance: f64,
+    /// Node-link lanes (here, 30 m before the turn; 0 = unknown), AtcLaneCount.
+    pub atc_lanes: Option<(u8, u8)>,
+    /// The node-link's next ramp -> main-line point, set on the ticks that look it up (AtcMerge).
+    #[serde(skip)]
+    pub merge_ahead: Option<super::merge::MergeAhead>,
+    /// TMAP lane guidance while fresh (see LaneGuide).
+    pub lane_guide: Option<LaneGuide>,
+    /// Lane changes the current turn needs by TMAP, when known (logged).
+    pub atc_lane_changes: Option<u8>,
     pub x_next_turn_distance: f64,
     pub main_text: String,
     pub next_main_text: String,
@@ -152,6 +189,10 @@ impl Default for NavigationState {
             turn_info: -1,
             next_turn_info: -1,
             x_turn_distance: 0.,
+            atc_lanes: None,
+            merge_ahead: None,
+            lane_guide: None,
+            atc_lane_changes: None,
             x_next_turn_distance: 0.,
             main_text: String::new(),
             next_main_text: String::new(),
@@ -214,8 +255,18 @@ pub struct SpeedState {
     pub max_left_seconds: i64,
     pub carrot_left_seconds: i64,
     pub sdi_inform: bool,
-    pub atc_paused: bool,
+    pub fork_cancel: super::fork_cancel::ForkCancel,
+    /// ATC approach speed latch (atc.rs).
+    pub atc_approach: super::atc::Approach,
+    /// ATC freeway fork left that stays on the main line (atc.rs).
+    pub keep_mainline: super::atc::KeepMainline,
+    /// (highway, controlled access) for this tick's ATC (atc::highway).
+    pub atc_road: (bool, bool),
+    /// Monotonic time of the current tick (s), for the fork cancel.
+    pub tick_now: f64,
     pub atc_activate_count: i64,
+    /// The stock speed bump held through a CAN gap (bump_hold.rs).
+    pub bump_hold: super::bump_hold::BumpHold,
 }
 impl Default for SpeedState {
     fn default() -> Self {
@@ -237,8 +288,13 @@ impl Default for SpeedState {
             max_left_seconds: 100,
             carrot_left_seconds: 100,
             sdi_inform: false,
-            atc_paused: false,
+            fork_cancel: Default::default(),
+            atc_approach: Default::default(),
+            keep_mainline: Default::default(),
+            atc_road: (false, false),
+            tick_now: 0.,
             atc_activate_count: 0,
+            bump_hold: Default::default(),
         }
     }
 }
@@ -274,6 +330,13 @@ pub struct TickInput {
     pub gps: GpsInput,
     #[serde(default)]
     pub nav_instruction: Option<InstructionInput>,
+    /// The desire helper waiting in preLaneChange: 1 left, 2 right, 0 not (gap.rs).
+    #[serde(default)]
+    pub lane_change_wait: u8,
+    /// The model path's (curvature now, largest |curvature| 1-3 s ahead), 1/m
+    /// (curve::path_bend); None without a usable model.
+    #[serde(default)]
+    pub path_bend: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -285,4 +348,78 @@ pub struct InstructionInput {
     pub primary_text: String,
     pub kind: String,
     pub modifier: String,
+}
+
+/// TMAP lane guidance (carrotNavi.laneCurrent) for ATC.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct LaneGuide {
+    pub count: i64,
+    pub current: i64,
+    /// Lanes (1-based) that keep to the route.
+    pub on_route: Vec<i64>,
+    /// Metres to the guided point.
+    pub distance: f64,
+}
+
+impl LaneGuide {
+    /// Usable guidance from a lane record: visible, the car's lane known, a
+    /// route lane marked.
+    pub fn from_tmap(
+        visible: bool,
+        count: i64,
+        current: i64,
+        distance_m: i64,
+        available: &[i64],
+    ) -> Option<Self> {
+        if !visible || count < 2 || !(1..=count).contains(&current) || distance_m < 0 {
+            return None;
+        }
+        let on_route: Vec<i64> = (1..=count)
+            .zip(available)
+            .filter(|(_, flag)| **flag != 0)
+            .map(|(lane, _)| lane)
+            .collect();
+        (!on_route.is_empty()).then_some(Self {
+            count,
+            current,
+            on_route,
+            distance: distance_m as f64,
+        })
+    }
+
+    /// Lane changes from the car's lane to the nearest route lane when the
+    /// guided point is the turn `distance` m ahead (within 80 m).
+    pub fn changes_for(&self, distance: f64) -> Option<u8> {
+        if !(1..=self.count).contains(&self.current)
+            || !distance.is_finite()
+            || !self.distance.is_finite()
+            || (self.distance - distance).abs() > 80.
+        {
+            return None;
+        }
+        let k = self
+            .on_route
+            .iter()
+            .copied()
+            .filter(|lane| (1..=self.count).contains(lane))
+            .map(|lane| (lane - self.current).abs())
+            .min()?;
+        u8::try_from(k).ok()
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::LaneGuide;
+
+    #[test]
+    fn route_lanes_have_to_exist_on_the_guided_road() {
+        assert!(LaneGuide::from_tmap(true, 2, 1, 60, &[0, 0, 1]).is_none());
+        assert!(LaneGuide::from_tmap(true, 2, 1, -1, &[0, 1]).is_none());
+        let mut g = LaneGuide::from_tmap(true, 3, 2, 60, &[1, 0, 0, 1]).unwrap();
+        assert_eq!(g.on_route, [1]);
+        assert_eq!(g.changes_for(60.), Some(1));
+        g.distance = f64::NAN;
+        assert_eq!(g.changes_for(60.), None);
+    }
 }

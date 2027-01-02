@@ -15,7 +15,21 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 
 pub type Message = Builder<HeapAllocator>;
-pub const SERVICES: [&str; 13] = [
+
+/// Replaces a cached `Message` with a fresh single-root arena.
+///
+/// Cap'n Proto `Builder` arenas are append-only, so calling `set_root` on a
+/// long-lived `Message` leaks every superseded root until the builder is dropped.
+pub fn replace_root<T: capnp::traits::Owned>(
+    slot: &mut Message,
+    value: impl capnp::traits::SetterInput<T>,
+) -> capnp::Result<()> {
+    let mut fresh = Message::new_default();
+    fresh.set_root(value)?;
+    *slot = fresh;
+    Ok(())
+}
+pub const SERVICES: [&str; 14] = [
     "pandaStates",
     "carControl",
     "onroadEvents",
@@ -29,6 +43,8 @@ pub const SERVICES: [&str; 13] = [
     "livePose",
     "selfdriveState",
     "lateralPlan",
+    // joongyu01 cruise.py `_paddle_highway`: the navigation app's road class.
+    "carrotNavi",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +123,16 @@ pub enum Error {
 pub struct ApplyInput<'a> {
     pub control: car_control::Reader<'a>,
     pub now_ns: u64,
+    /// The card's subscriptions, for vehicle features that check other
+    /// services' freshness (Hyundai SPAS indicators).
+    pub subscribers: Option<&'a openpilot_messaging::state::State>,
+    pub initialized: bool,
+    /// carrot `lateral_startup.update(...)`.
+    pub lateral_ready: bool,
+    pub impact_reboot: bool,
+    /// Latest Xiaoge vision result and `CLOCK_MONOTONIC` ns.
+    pub vision: Option<&'a VisionResult>,
+    pub monotonic_ns: u64,
     pub model: Option<model_data_v2::Reader<'a>>,
     pub radar: Option<radar_state::Reader<'a>>,
 }
@@ -155,6 +181,15 @@ pub trait Vehicle {
     fn speedcam_gas_tok_consumed(&self) -> bool {
         false
     }
+    /// Names of timed-out CAN messages for the canError text2.
+    fn invalid_can_messages(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Stock SCC set speed (km/h) while a restart hand-over waits (carrot
+    /// PR580 `stock_adopt_kph`); 0 = nothing to adopt.
+    fn stock_adopt_kph(&self) -> f64 {
+        0.
+    }
     fn update(&mut self, packets: &[Packet], now_ns: u64) -> Result<Message, Error>;
     fn init(&mut self, io: &mut impl StartupIo) -> Result<(), Error>;
     fn apply(&mut self, input: ApplyInput<'_>) -> Result<ApplyOutput, Error>;
@@ -166,6 +201,7 @@ pub trait StateTail {
         0.
     }
     fn set_speedcam_gas_tok_consumed(&mut self, _consumed: bool) {}
+    fn set_stock_adopt_kph(&mut self, _kph: f64) {}
     fn take_prints(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -226,6 +262,8 @@ pub struct Card {
     pub initialized_previous: bool,
     lateral_startup: openpilot_control_policy::lateral_readiness::Gate,
     pub can_timeouts: u64,
+    /// Last `CanParserResult` written (canError text2).
+    can_parser_result: String,
     pub last_actuators: Message,
     previous_state: Message,
     previous_enabled: bool,
@@ -243,6 +281,7 @@ pub struct Card {
     experimental: bool,
     pub remaining: f64,
     pub diagnostics: Diagnostics,
+    native_voice: Option<crate::voice_indicator::NativeVoiceIndicator>,
 }
 impl Card {
     pub fn new(
@@ -258,12 +297,16 @@ impl Card {
         previous_state.init_root::<car_state::Builder>();
         let mut last_actuators = Message::new_default();
         last_actuators.init_root::<car_control::actuators::Builder>();
+        let native_voice =
+            crate::voice_indicator::native(params.get_root_as_reader::<car_params::Reader>()?)
+                .map(crate::voice_indicator::NativeVoiceIndicator::new);
         Ok(Self {
             params,
             settings,
             initialized_previous: false,
             lateral_startup: Default::default(),
             can_timeouts: 0,
+            can_parser_result: String::new(),
             last_actuators,
             previous_state,
             previous_enabled: false,
@@ -281,6 +324,37 @@ impl Card {
             experimental,
             remaining: 0.,
             diagnostics: Diagnostics::default(),
+            native_voice,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{replace_root, Message};
+    use openpilot_cereal::car_capnp::car_state;
+
+    #[test]
+    fn replace_root_keeps_arena_size_bounded() {
+        let mut slot = Message::new_default();
+        slot.init_root::<car_state::Builder>();
+
+        let mut first_words = 0;
+        for step in 0..1_000u32 {
+            let mut incoming = Message::new_default();
+            let mut cs = incoming.init_root::<car_state::Builder>();
+            cs.set_v_ego(step as f32);
+            cs.set_can_valid(step % 2 == 0);
+            replace_root(&mut slot, cs.into_reader()).unwrap();
+            if step == 0 {
+                first_words = slot.size_in_words();
+            }
+        }
+
+        assert_eq!(slot.size_in_words(), first_words);
+        assert_eq!(slot.get_segments_for_output().len(), 1);
+        let latest = slot.get_root_as_reader::<car_state::Reader>().unwrap();
+        assert_eq!(latest.get_v_ego(), 999.0);
+        assert!(!latest.get_can_valid());
     }
 }

@@ -1,7 +1,9 @@
+// Android shares the Linux kernel ABI; the phone HUD only builds isolated
+// subscribers there and never maps a queue.
 #[cfg(not(all(
     target_endian = "little",
     target_pointer_width = "64",
-    target_os = "linux"
+    any(target_os = "linux", target_os = "android")
 )))]
 compile_error!("openpilot-msgq requires the original 64-bit little-endian Linux ABI");
 
@@ -48,13 +50,3 @@ pub use vision_buffer::VisionBufferDescriptor;
 pub use vision_server::UnalignedWebcamImage;
 #[cfg(feature = "native-skip-miri")]
 pub use vision_server::{RawVisionImage, VisionImage, VisionServer};
-
-#[cfg(all(test, feature = "native-skip-miri"))]
-mod abi_tests;
-
-#[cfg(all(test, feature = "native-skip-miri"))]
-#[path = "../tests/support/mod.rs"]
-mod test_process;
-
-#[cfg(all(test, feature = "native-skip-miri", not(feature = "visionipc-ion")))]
-mod vision_boundary_tests;

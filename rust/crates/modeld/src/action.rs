@@ -26,6 +26,9 @@ pub struct ActionInputs {
 pub struct PlanActionInput<'a> {
     pub plan: &'a [[f32; 15]; 33],
     pub direct_action: Option<[f32; 2]>,
+    /// The model's own desired curvature (2024 supercombo head): steers
+    /// instead of the plan, acceleration still comes from the plan.
+    pub direct_curvature: Option<f32>,
 }
 
 /// Preserves the source's failed four-dimensional plan_stds lookup (y_std = 0).
@@ -58,7 +61,8 @@ pub fn from_plan(output: PlanActionInput<'_>, previous: Action, inputs: ActionIn
         Some([lateral_acceleration, acceleration]) => {
             // NumPy 2 divides the f32 action by a weak Python scalar in f32.
             // This narrowing preserves its rounded denominator before division.
-            let speed_squared = inputs.v_ego.max(1.0).powi(2) as f32;
+            // carrot a47fd16e5 (commaai 0c40995): low-speed floor 2.5 m/s.
+            let speed_squared = inputs.v_ego.max(2.5).powi(2) as f32;
             (
                 f64::from(acceleration),
                 f64::from(lateral_acceleration / speed_squared),
@@ -67,15 +71,21 @@ pub fn from_plan(output: PlanActionInput<'_>, previous: Action, inputs: ActionIn
         None => {
             let acceleration = 2.0 * (target_speed - f64::from(plan[0][3])) / inputs.long_action_t
                 - f64::from(plan[0][6]);
-            let yaw = interpolate(plan, 11, inputs.lat_action_t);
-            // np.clip preserves NaN, unlike f64::max.
-            let speed = if inputs.v_ego < 1.0 {
-                1.0
-            } else {
-                inputs.v_ego
+            let curvature = match output.direct_curvature {
+                // 2024 controlsd steered with modelV2.action.desiredCurvature,
+                // the model head itself.
+                Some(curvature) => f64::from(curvature),
+                None => {
+                    let yaw = interpolate(plan, 11, inputs.lat_action_t);
+                    // np.clip preserves NaN, unlike f64::max.
+                    let speed = if inputs.v_ego < 1.0 {
+                        1.0
+                    } else {
+                        inputs.v_ego
+                    };
+                    2.0 * (yaw / (speed * inputs.lat_action_t)) - f64::from(plan[0][14]) / speed
+                }
             };
-            let curvature =
-                2.0 * (yaw / (speed * inputs.lat_action_t)) - f64::from(plan[0][14]) / speed;
             (acceleration, curvature)
         }
     };
@@ -134,5 +144,67 @@ fn interpolate(plan: &[[f32; 15]; 33], column: usize, time: f64) -> f64 {
         f64::NAN
     } else {
         f64::from(plan[32][column])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn direct(v_ego: f64) -> f64 {
+        let plan = [[0.0_f32; 15]; 33];
+        from_plan(
+            PlanActionInput {
+                plan: &plan,
+                direct_action: Some([1.0, 0.0]),
+                direct_curvature: None,
+            },
+            Action::default(),
+            ActionInputs {
+                lat_action_t: 0.2,
+                long_action_t: 0.3,
+                v_ego,
+                lat_smooth_seconds: 0.0,
+                v_ego_stopping: 0.5,
+            },
+        )
+        .desired_curvature
+    }
+
+    #[test]
+    fn direct_curvature_steers_and_the_plan_still_sets_acceleration() {
+        let mut plan = [[0.0_f32; 15]; 33];
+        for row in &mut plan {
+            row[3] = 10.0; // speed
+            row[11] = 0.5; // yaw: would steer if the plan were used
+        }
+        plan[0][3] = 9.0;
+        let inputs = ActionInputs {
+            lat_action_t: 0.2,
+            long_action_t: 0.3,
+            v_ego: 10.0,
+            lat_smooth_seconds: 0.0,
+            v_ego_stopping: 0.5,
+        };
+        let input = |direct_curvature| PlanActionInput {
+            plan: &plan,
+            direct_action: None,
+            direct_curvature,
+        };
+        let head = from_plan(input(Some(0.002)), Action::default(), inputs);
+        let from_plan_only = from_plan(input(None), Action::default(), inputs);
+        assert!((head.desired_curvature - 0.002).abs() < 1e-9);
+        assert!(from_plan_only.desired_curvature.abs() > 0.1);
+        assert_eq!(
+            head.desired_acceleration,
+            from_plan_only.desired_acceleration
+        );
+    }
+
+    #[test]
+    fn direct_action_curvature_uses_the_2_5_m_s_floor() {
+        assert!((direct(1.0) - 1.0 / 6.25).abs() < 1e-7);
+        assert!((direct(2.0) - 1.0 / 6.25).abs() < 1e-7);
+        assert!((direct(5.0) - 1.0 / 25.0).abs() < 1e-7);
     }
 }
